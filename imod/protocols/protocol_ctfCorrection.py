@@ -37,7 +37,7 @@ from pyworkflow.protocol import STEPS_PARALLEL, ProtStreamingBase
 from pyworkflow.utils import Message, redStr, cyanStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import TiltSeries, TiltImage, SetOfTiltSeries, CTFTomoSeries
-from tomo.utils import getCommonTsAndCtfElements
+from tomo.utils import getPresentAcqOrdersTsAndCtf
 from imod import utils
 from imod.constants import (DEFOCUS_EXT, TLT_EXT, XF_EXT, ODD,
                             EVEN, OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME, CTF_PHASE_FLIP_PROGRAM,
@@ -292,7 +292,7 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
         ts = self._getInputTs(tsId)
         with self._lock:
             ctf = self.getInputCtfSet()[{CTFTomoSeries.TS_ID_FIELD: tsId}]
-        return ts, ctf, getCommonTsAndCtfElements(ts, ctf)
+        return ts, ctf, getPresentAcqOrdersTsAndCtf(ts, ctf)
 
     def _generateDefocusFile(self,
                              ts: TiltSeries,
