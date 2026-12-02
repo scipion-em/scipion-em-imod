@@ -25,7 +25,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists
 import numpy as np
 import pyworkflow.protocol.params as params
@@ -38,7 +37,7 @@ from pyworkflow.utils import Message, cyanStr, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import SetOfTiltSeries, TiltSeries, TiltImage
 from imod.constants import (TLT_EXT, PREXF_EXT, PREXG_EXT,
-                            OUTPUT_TILTSERIES_NAME,
+                            OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME,
                             OUTPUT_TS_INTERPOLATED_NAME, XFTOXG_PROGRM, TILT_XCORR_PROGRAM)
 
 logger = logging.getLogger(__name__)
@@ -123,53 +122,25 @@ class ProtImodXcorrPrealignment(ProtImodBase, ProtImodBaseXcorrFidModel, ProtStr
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
         self._initialize()
-        closeSetStepDeps = []
         inTsSet = self.getInputTsSet()
-        outTsSet = getattr(self, OUTPUT_TILTSERIES_NAME, None)
-        self.readingOutput(outTsSet)
+        self.readingOutput(getattr(self, OUTPUT_TILTSERIES_NAME, None))
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            convId = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            compId = self._insertFunctionStep(self.computeXcorrStep, tsId, prerequisites=[convId], needsGPU=False)
+            return self._insertFunctionStep(self.createAliTsStep, tsId, prerequisites=[compId], needsGPU=False)
 
-            if not inTsSet.isStreamOpen() and Counter(self.tsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_TILTSERIES_NAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                convId = self._insertFunctionStep(self.convertInStep,
-                                                  ts,
-                                                  prerequisites=[],
-                                                  needsGPU=False)
-                compId = self._insertFunctionStep(self.computeXcorrStep,
-                                                  ts,
-                                                  prerequisites=[convId],
-                                                  needsGPU=False)
-                outId = self._insertFunctionStep(self.createAliTsStep,
-                                                 ts,
-                                                 prerequisites=[compId],
-                                                 needsGPU=False)
-                closeSetStepDeps.append(outId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-
-            self.refreshStreaming(inTsSet)
+        self._runTsStreaming(inTsSet, scheduleTs, OUTPUT_TILTSERIES_NAME)
 
     # --------------------------- STEPS functions -----------------------------
-    def convertInStep(self, ts: TiltSeries):
+    def convertInStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         self.convertInputStep(ts, ts.getTsPresentAcqOrders())
 
-    def computeXcorrStep(self, ts: TiltSeries):
+    def computeXcorrStep(self, tsId: str):
         """Compute transformation matrix for each tilt series. """
-        tsId = ts.getTsId()
+        ts = self._getInputTs(tsId)
         if tsId not in self.failedItems:
             try:
                 logger.info(cyanStr(f'tsId = {tsId} -> Correcting the translations with {TILT_XCORR_PROGRAM}...'))
@@ -214,9 +185,13 @@ class ProtImodXcorrPrealignment(ProtImodBase, ProtImodBaseXcorrFidModel, ProtStr
                                     f'failed with the exception -> {e}'))
                 logger.error(traceback.format_exc())
 
-    def createAliTsStep(self, ts: TiltSeries):
+    def createAliTsStep(self, tsId: str):
         """ Generate tilt-series with the associated transform matrix """
-        tsId = ts.getTsId()
+        ts = self._getInputTs(tsId)
+        if tsId in self._getPublishedTsIds(OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return
@@ -239,16 +214,8 @@ class ProtImodXcorrPrealignment(ProtImodBase, ProtImodBaseXcorrFidModel, ProtStr
             tAx = self.getTiltAxisOrientation(ts)
             aliMatrixStack = readXfFile(outputFn)
             inTsSetPointer = self.getInputTsSet(pointer=True)
-            # Set of tilt-series
-            outTsSet = self.getOutputSetOfTS(inTsSetPointer,
-                                             tiltAxisAngle=tAx)
-            # Tilt-series
-            outTs = TiltSeries()
-            outTs.copyInfo(ts)
-            outTs.getAcquisition().setTiltAxisAngle(self.getTiltAxisOrientation(ts))
-            outTs.setAlignment2D()
-            outTsSet.append(outTs)
-            # Tilt-images
+            # Tilt-images, every one built before anything is published
+            outTis = []
             stackIndex = 0
             for ti in ts.iterItems(orderBy=TiltImage.INDEX_FIELD):
                 outTi = TiltImage()
@@ -258,6 +225,17 @@ class ProtImodXcorrPrealignment(ProtImodBase, ProtImodBaseXcorrFidModel, ProtStr
                     stackIndex += 1
                 else:
                     self.updateDisabledTi(outTi)
+                outTis.append(outTi)
+            # Set of tilt-series
+            outTsSet = self.getOutputSetOfTS(inTsSetPointer,
+                                             tiltAxisAngle=tAx)
+            # Tilt-series
+            outTs = TiltSeries()
+            outTs.copyInfo(ts)
+            outTs.getAcquisition().setTiltAxisAngle(self.getTiltAxisOrientation(ts))
+            outTs.setAlignment2D()
+            outTsSet.append(outTs)
+            for outTi in outTis:
                 outTs.append(outTi)
             # Data persistence
             outTs.write()

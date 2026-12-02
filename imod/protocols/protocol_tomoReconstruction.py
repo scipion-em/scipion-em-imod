@@ -25,7 +25,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists
 import pyworkflow.protocol.params as params
 from pyworkflow.protocol import ProtStreamingBase
@@ -36,7 +35,7 @@ from tomo.objects import Tomogram, SetOfTomograms, TiltSeries
 from imod import Plugin
 from imod.protocols import ProtImodBase
 from imod.constants import (TLT_EXT, ODD, EVEN, MRC_EXT,
-                            OUTPUT_TOMOGRAMS_NAME, TRIMVOL_PROGRAM, TILT_PROGRAM)
+                            OUTPUT_TOMOGRAMS_NAME, OUTPUT_TS_FAILED_NAME, TRIMVOL_PROGRAM, TILT_PROGRAM)
 
 logger = logging.getLogger(__name__)
 
@@ -234,55 +233,27 @@ class ProtImodTomoReconstruction(ProtImodBase, ProtStreamingBase):
         call the self._insertFunctionStep method.
         """
         self._initialize()
-        tomoWidth = self.tomoWidth.get()
         inTsSet = self.getInputTsSet()
-        outTomoSet = getattr(self, OUTPUT_TOMOGRAMS_NAME, None)
-        self.readingOutput(outTomoSet, tsIdListName="tsReadList")
+        self.readingOutput(getattr(self, OUTPUT_TOMOGRAMS_NAME, None))
         widthWarnTsIds = []
-        closeSetStepDeps = []
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # The width asked for, unless this tilt series is narrower (then, its whole width)
+            tomoWidth = self.tomoWidth.get()
+            if tomoWidth > self._getInputTs(tsId).getXDim():
+                tomoWidth = 0
+                widthWarnTsIds.append(tsId)
+            # Only persistable arguments: Continue rebuilds the steps from them
+            cId = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            recId = self._insertFunctionStep(self.computeReconstructionStep, tsId, tomoWidth, prerequisites=cId,
+                                             needsGPU=True)
+            return self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=recId, needsGPU=False)
 
-            if not inTsSet.isStreamOpen() and Counter(self.tsReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_TOMOGRAMS_NAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                xDim = ts.getXDim()
-                if tomoWidth > xDim:
-                    tomoWidth = 0
-                    widthWarnTsIds.append(tsId)
-                cId = self._insertFunctionStep(self.convertInStep,
-                                               ts,
-                                               prerequisites=[],
-                                               needsGPU=False)
-                recId = self._insertFunctionStep(self.computeReconstructionStep,
-                                                 tsId,
-                                                 tomoWidth,
-                                                 prerequisites=cId,
-                                                 needsGPU=True)
-                cOutId = self._insertFunctionStep(self.createOutputStep,
-                                                  ts,
-                                                  prerequisites=recId,
-                                                  needsGPU=False)
-                closeSetStepDeps.append(cOutId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsReadList.append(tsId)
-
-            self.refreshStreaming(inTsSet)
+        self._runTsStreaming(inTsSet, scheduleTs, OUTPUT_TOMOGRAMS_NAME)
 
     # --------------------------- STEPS functions -----------------------------
-    def convertInStep(self, ts: TiltSeries):
+    def convertInStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         super().convertInputStep(ts, presentAcqOrders=ts.getTsPresentAcqOrders())
 
     def computeReconstructionStep(self, tsId: str, tomoWidth: int):
@@ -357,8 +328,12 @@ class ProtImodTomoReconstruction(ProtImodBase, ProtStreamingBase):
                                     f'failed with the exception -> {e}'))
                 logger.error(traceback.format_exc())
 
-    def createOutputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def createOutputStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
+        if tsId in self._getPublishedTsIds(OUTPUT_TOMOGRAMS_NAME, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return

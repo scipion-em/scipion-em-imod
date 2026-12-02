@@ -32,11 +32,12 @@ import pyworkflow.protocol.params as params
 from imod.protocols.protocol_fiducialModel import MODEL2POINT_PROGRAM
 from pyworkflow.object import Pointer, Set
 from pyworkflow.protocol import STEPS_PARALLEL
-from pyworkflow.utils import Message, cyanStr, redStr
-from tomo.objects import SetOfCoordinates3D, Coordinate3D
+from pyworkflow.utils import Message, cyanStr, redStr, yellowStr, makePath, cleanPath
+from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
+from tomo.objects import SetOfCoordinates3D, Coordinate3D, SetOfTomograms
 import tomo.constants as constants
 from imod.protocols import ProtImodBase
-from imod.constants import XYZ_EXT, MOD_EXT, OUTPUT_COORDINATES_3D_NAME
+from imod.constants import XYZ_EXT, MOD_EXT, OUTPUT_COORDINATES_3D_NAME, OUTPUT_TOMOS_FAILED_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,8 @@ FINDBEADS3D_PROGRAM = 'findbeads3d'
 # Beads color options
 DARK_BEADS = 0
 LIGHT_BEADS = 1
+
+STEP_RESULTS_DIR = 'STEP_RESULTS'
 
 
 class ProtImodGoldBeadPicker3d(ProtImodBase):
@@ -55,7 +58,8 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
     """
 
     _label = 'Gold bead picker 3D'
-    _possibleOutputs = {OUTPUT_COORDINATES_3D_NAME: SetOfCoordinates3D}
+    _possibleOutputs = {OUTPUT_COORDINATES_3D_NAME: SetOfCoordinates3D,
+                        OUTPUT_TOMOS_FAILED_NAME: SetOfTomograms}
     stepsExecutionMode = STEPS_PARALLEL
 
     # -------------------------- DEFINE param functions -----------------------
@@ -109,6 +113,7 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
     def _insertAllSteps(self):
         allOutputId = []
         self._initialize()
+        self._prepareFailedForRetry()
         for tsId in self.tomoDict.keys():
             pickId = self._insertFunctionStep(self.pickGoldBeadsStep,
                                               tsId,
@@ -127,6 +132,7 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
         self.tomoDict = {tomo.getTsId(): tomo.clone() for tomo in self.getInputTomoSet()}
 
     def pickGoldBeadsStep(self, tsId):
+        """ Returns its result file only when beads were found: Continue picks again in the others. """
         try:
             logger.info(cyanStr(f'tsId = {tsId} -> Finding the gold beads...'))
             self.genTsPaths(tsId)
@@ -154,6 +160,14 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
             }
             self.runProgram(MODEL2POINT_PROGRAM, paramsModel2Point)
 
+            if not self.formatGoldBead3DCoordinatesList(self.getExtraOutFile(tsId, ext=XYZ_EXT)):
+                self.failedItems.append(tsId)
+                logger.warning(yellowStr(f'tsId = {tsId} -> {FINDBEADS3D_PROGRAM} found no gold beads. '
+                                         f'Check the fiducials diameter and the bead contrast. It is '
+                                         f'left out and picked again on Continue.'))
+                return None
+            return self._stepResultFile('pick_%s' % tsId)
+
         except Exception as e:
             self.failedItems.append(tsId)
             logger.error(redStr(f'tsId = {tsId} -> {FINDBEADS3D_PROGRAM} or {MODEL2POINT_PROGRAM} execution '
@@ -161,36 +175,48 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
             logger.error(traceback.format_exc())
 
     def createOutputStep(self, tsId):
+        """ Returns its result file only when the beads were published: Continue retries the others. """
         tomo = self.tomoDict[tsId]
         if tsId in self.failedItems:
             self.addToOutFailedSet(tomo)
-        else:
-            try:
-                coordFilePath = self.getExtraOutFile(tsId, ext=XYZ_EXT)
-                if exists(coordFilePath):
-                    beadDiam = self.beadDiameter.get()
-                    coordList = self.formatGoldBead3DCoordinatesList(coordFilePath)
-                    output = self.getOutputSetOfCoordinates3Ds(self.getInputTomoSet(pointer=True))
-                    output.setBoxSize(beadDiam)
+            return None
+        coordFilePath = self.getExtraOutFile(tsId, ext=XYZ_EXT)
+        try:
+            coordList = self.formatGoldBead3DCoordinatesList(coordFilePath) if exists(coordFilePath) else []
+            if not coordList:
+                raise Exception(f'Output file {coordFilePath} was not generated or has no beads')
+            self._publishCoordinates(tomo, coordList)
+        except Exception as e:
+            logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}. '
+                                f'It is left out and picked again on Continue.'))
+            logger.error(traceback.format_exc())
+            self.addToOutFailedSet(tomo)
+            return None
+        return self._stepResultFile('output_%s' % tsId)
 
-                    for element in coordList:
-                        newCoord3D = Coordinate3D()
-                        newCoord3D.setVolume(tomo)
-                        newCoord3D.setX(element[0], constants.BOTTOM_LEFT_CORNER)
-                        newCoord3D.setY(element[1], constants.BOTTOM_LEFT_CORNER)
-                        newCoord3D.setZ(element[2], constants.BOTTOM_LEFT_CORNER)
+    @retry_on_sqlite_lock(log=logger)
+    def _publishCoordinates(self, tomo, coordList: List[List[float]]) -> None:
+        with self._lock:
+            output = self.getOutputSetOfCoordinates3Ds(self.getInputTomoSet(pointer=True))
+            output.setBoxSize(self.beadDiameter.get())
 
-                        output.append(newCoord3D)
-                        output.update(newCoord3D)
+            for element in coordList:
+                newCoord3D = Coordinate3D()
+                newCoord3D.setVolume(tomo)
+                newCoord3D.setX(element[0], constants.BOTTOM_LEFT_CORNER)
+                newCoord3D.setY(element[1], constants.BOTTOM_LEFT_CORNER)
+                newCoord3D.setZ(element[2], constants.BOTTOM_LEFT_CORNER)
 
-                    # Data persistence
-                    output.write()
-                    self._store(output)
-                else:
-                    logger.error(redStr(f'tsId = {tsId} -> Output file {coordFilePath} was not generated. Skipping... '))
-            except Exception as e:
-                logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}. Skipping... '))
-                logger.error(traceback.format_exc())
+                output.append(newCoord3D)
+                output.update(newCoord3D)
+
+            # Data persistence
+            output.write()
+            self._store(output)
+
+    def closeOutputSetsStep(self, attrib):
+        super().closeOutputSetsStep(attrib)
+        return self._stepResultFile('close')
 
     # --------------------------- INFO functions ------------------------------
     def _summary(self):
@@ -198,12 +224,39 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
 
         coords3D = getattr(self, OUTPUT_COORDINATES_3D_NAME, None)
         if coords3D is not None:
-            summary.append(f"Input tomograms: {self.getInputTsSet().getSize()}\n"
+            summary.append(f"Input tomograms: {self.getInputTomoSet().getSize()}\n"
                            "Output coordinates 3D: "
                            f"{coords3D.getSize()}")
         return summary
 
     # --------------------------- UTILS functions -----------------------------
+    def _stepResultPath(self, name: str) -> str:
+        return self._getExtraPath(STEP_RESULTS_DIR, '%s.TXT' % name)
+
+    def _stepResultFile(self, name: str) -> str:
+        """ The result file of a step: Continue runs the step again once it is removed. """
+        makePath(self._getExtraPath(STEP_RESULTS_DIR))
+        path = self._stepResultPath(name)
+        open(path, 'a').close()
+        return path
+
+    def _publishedTsIds(self) -> set:
+        coords3D = getattr(self, OUTPUT_COORDINATES_3D_NAME, None)
+        return set(coords3D.getUniqueValues(Coordinate3D.TOMO_ID_ATTR)) if coords3D else set()
+
+    def _prepareFailedForRetry(self) -> None:
+        """ Have Continue pick again in the tomograms that failed (or whose beads were never published).
+
+        pyworkflow does not run a finished step again, so their steps, and the closing one, lose their
+        result files. The failed output is dropped and made again with whatever fails this time. """
+        self._dropFailedOutputs()
+        publishedTsIds = self._publishedTsIds()
+        retried = [tsId for tsId in self.tomoDict if tsId not in publishedTsIds]
+        for tsId in retried:
+            cleanPath(self._stepResultPath('pick_%s' % tsId), self._stepResultPath('output_%s' % tsId))
+        if retried:
+            cleanPath(self._stepResultPath('close'))
+
     def getOutputSetOfCoordinates3Ds(self,
                                      inTomosSetPointer: Pointer) -> SetOfCoordinates3D:
         coords3D = getattr(self, OUTPUT_COORDINATES_3D_NAME, None)
@@ -236,6 +289,8 @@ class ProtImodGoldBeadPicker3d(ProtImodBase):
 
             for line in coorText:
                 vector = line.split()
+                if not vector:
+                    continue
                 coorList.append([float(vector[0]), float(vector[1]), float(vector[2])])
 
         return coorList

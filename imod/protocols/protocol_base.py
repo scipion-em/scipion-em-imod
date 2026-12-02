@@ -38,6 +38,7 @@ from pyworkflow.utils import path, cyanStr, redStr, yellowStr
 from pwem.protocols import EMProtocol
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.protocols.protocol_base import ProtTomoBase
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 from tomo.objects import (SetOfTiltSeries, SetOfTomograms, SetOfCTFTomoSeries,
                           TiltSeries, TiltImage, SetOfLandmarkModels, Tomogram)
 from imod import Plugin
@@ -52,7 +53,7 @@ PROCESS_ODD_EVEN = 'processOddEven'
 BINNING_FACTOR = 'binning'
 
 
-class ProtImodBase(EMProtocol, ProtTomoBase):
+class ProtImodBase(EMProtocol, ProtTomoBase, TomoStreamingBase):
     """ Base class with methods used in the rest of the imod protocols. """
 
     def __init__(self, **kwargs):
@@ -105,6 +106,100 @@ class ProtImodBase(EMProtocol, ProtTomoBase):
     def _initialize(self):
         self.doOddEven = self.applyToOddEven(self.getInputTsSet())
 
+    def _runTsStreaming(self, inTsSet: SetOfTiltSeries, scheduleTs: typing.Callable[[str], int],
+                        closeOutputs: Union[List[str], str]) -> None:
+        """ Streaming generator loop shared by the protocols processing a Set of tilt series.
+
+        :param scheduleTs: inserts the steps of one tilt series, given its tsId, and returns the id of the step
+            the output closing must wait for.
+        :param closeOutputs: outputs the closing step checks.
+
+        The input is read above the highest id seen, so a poll costs what arrived and not the whole history;
+        tilt series without tilt images yet stay pending, and once the producer is closed the ids that became
+        visible late are recovered. What is already in the outputs (see readingOutput) is not scheduled again.
+        """
+        closeSetStepDeps = []
+        cursor = TsInputCursor()
+        while True:
+            if self._streamingMustStop():
+                logger.info(yellowStr('The run is over, no more tilt series will be processed.'))
+                break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inTsSet.isStreamOpen()
+            with self._lock:
+                self._refreshEmptyPendingTs(inTsSet, cursor)
+                # Closed and complete: everything the producer declares has been seen
+                inputComplete = self._discoverTs(inTsSet, cursor, set(self.tsIdReadList), inputClosed)
+
+            for tsId in sorted(tsId for tsId, (_, size) in cursor.pending.items() if size > 0):
+                del cursor.pending[tsId]
+                closeSetStepDeps.append(scheduleTs(tsId))
+                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
+                self.tsIdReadList.append(tsId)
+
+            if inputComplete:
+                # What is left has no tilt images to process
+                if cursor.pending:
+                    logger.info(yellowStr(f'Tilt series without tilt images: {sorted(cursor.pending)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self.closeOutputSetsStep,
+                                         closeOutputs,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
+
+            self.refreshStreaming(inTsSet)
+
+    def _runPairedTsStreaming(self, mainSet, otherSet, scheduleTs: typing.Callable[[str], int],
+                              closeOutputs: Union[List[str], str], waitOtherClosed: bool = True) -> None:
+        """ Like _runTsStreaming, for protocols that pair, by tsId, the items of two inputs (e.g. landmark
+        models or CTFs with their tilt series): a tsId is scheduled once both inputs hold it with content.
+
+        :param waitOtherClosed: close only once otherSet is closed too; when False, the closing of mainSet is
+            enough (otherSet is then the Set mainSet was computed from).
+        """
+        closeSetStepDeps = []
+        mainCursor, otherCursor = TsInputCursor(), TsInputCursor()
+        while True:
+            if self._streamingMustStop():
+                logger.info(yellowStr('The run is over, no more tilt series will be processed.'))
+                break
+            # Read before discovering: once a producer is closed, this poll sees everything it holds
+            mainClosed, otherClosed = not mainSet.isStreamOpen(), not otherSet.isStreamOpen()
+            doneTsIds = set(self.tsIdReadList)
+            with self._lock:
+                self._refreshEmptyPendingTs(mainSet, mainCursor)
+                mainComplete = self._discoverTs(mainSet, mainCursor, doneTsIds, mainClosed)
+                self._refreshEmptyPendingTs(otherSet, otherCursor)
+                otherComplete = self._discoverTs(otherSet, otherCursor, doneTsIds, otherClosed)
+
+            for tsId in sorted(mainCursor.pending.keys() & otherCursor.pending.keys()):
+                if mainCursor.pending[tsId][1] == 0 or otherCursor.pending[tsId][1] == 0:
+                    continue
+                del mainCursor.pending[tsId], otherCursor.pending[tsId]
+                closeSetStepDeps.append(scheduleTs(tsId))
+                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
+                self.tsIdReadList.append(tsId)
+
+            # Complete: closed, with everything declared already seen. An otherSet still open is only waited for
+            # when asked to
+            if mainComplete and (otherComplete or (not waitOtherClosed and not otherClosed)):
+                # What is left is missing from one input or has no content to process
+                leftTsIds = mainCursor.pending.keys() | (otherCursor.pending.keys() if waitOtherClosed else set())
+                if leftTsIds:
+                    logger.info(yellowStr(f'Tilt series that cannot be processed: {sorted(leftTsIds)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self.closeOutputSetsStep,
+                                         closeOutputs,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
+
+            self.refreshStreaming(mainSet)
+            if otherSet.isStreamOpen():
+                with self._lock:
+                    otherSet.loadAllProperties()  # refresh status for the streaming
+
     def refreshStreaming(self,
                          inSet: Union[SetOfTiltSeries, SetOfLandmarkModels, SetOfCTFTomoSeries]):
         # Refresh status for the streaming
@@ -120,11 +215,11 @@ class ProtImodBase(EMProtocol, ProtTomoBase):
             if output:
                 output.close()
 
-    def linkTsStep(self, ts: TiltSeries) -> None:
+    def linkTsStep(self, tsId: str) -> None:
         try:
-            self._linkTs(ts)
+            self._linkTs(self._getInputTs(tsId))
         except Exception as e:
-            logger.error(redStr(f'tsId = {ts.getTsId()} -> input conversion failed with the exception -> {e}'))
+            logger.error(redStr(f'tsId = {tsId} -> input conversion failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
     def _linkTs(self, ts: TiltSeries):
@@ -485,16 +580,50 @@ class ProtImodBase(EMProtocol, ProtTomoBase):
                       outSet: Union[SetOfTiltSeries, SetOfTomograms,
                       SetOfLandmarkModels, SetOfCTFTomoSeries],
                       tsIdListName: str = None) -> None:
-        if outSet:
-            if tsIdListName:
-                tsIdList = getattr(self, tsIdListName)
-            else:
-                tsIdList = self.tsIdReadList
-            for item in outSet:
-                tsIdList.append(item.getTsId())
+        """ Register as done what is already in outSet, so Continue does not process it again.
+
+        What failed before is not done: Continue processes it again. The failed outputs are dropped
+        here and made again with whatever fails this time, so they never list a tilt series that has
+        been processed well since, nor list one twice. """
+        tsIdList = getattr(self, tsIdListName) if tsIdListName else self.tsIdReadList
+        self._dropFailedOutputs()
+        doneTsIds = self._getTsIdsOf(outSet)
+        tsIdList.extend(sorted(doneTsIds))
+        if tsIdList:
             self.info(cyanStr(f'Item processed {tsIdList}'))
         else:
             self.info(cyanStr('No items have been processed yet'))
+
+    def _dropFailedOutputs(self) -> None:
+        """ Remove the failed outputs of an earlier run: their tilt series are processed again.
+
+        Once per execution: what fails in this one stays listed. """
+        if getattr(self, '_failedOutputsDropped', False):
+            return
+        self._failedOutputsDropped = True
+        for outputName in (OUTPUT_TS_FAILED_NAME, OUTPUT_TOMOS_FAILED_NAME):
+            failedSet = getattr(self, outputName, None)
+            if failedSet is not None:
+                logger.info(cyanStr(f'{outputName}: processing again what failed before'))
+                self.deleteOutput(failedSet)
+
+    def _getPublishedTsIds(self, *outputNames: str) -> set:
+        """ The tsIds already in any of these outputs (those not created yet count as empty). """
+        tsIds = set()
+        for outputName in outputNames:
+            tsIds |= self._getTsIdsOf(getattr(self, outputName, None))
+        return tsIds
+
+    @staticmethod
+    def _getTsIdsOf(outSet) -> set:
+        """ The tsIds of the items of an output (tilt series, tomograms, CTFs or landmark models), read as
+        values without loading the items. """
+        return set(outSet.getUniqueValues(TiltSeries.TS_ID_FIELD)) if outSet else set()
+
+    def _getInputTs(self, tsId: str) -> TiltSeries:
+        """ The input tilt series of tsId: steps receive tsIds, which Continue can store and give back. """
+        with self._lock:
+            return self.getInputTsSet().getTiltSeriesFromTsId(tsId).clone()
 
     @staticmethod
     def getOutTsFileName(tsId, suffix=None, ext=MRCS_EXT):

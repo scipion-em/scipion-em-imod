@@ -79,17 +79,20 @@ class ProtImodManualCtfEstimation(ProtImodAutomaticCtfEstimation):
 
     def runAllSteps(self, obj):
         tsId = obj.getTsId()
-        self.convertInputStep(tsId)
+        # The conversion works on the tilt series of tsId, as in the automatic protocol
+        self.convertInStep(tsId)
         expDefoci = self.getExpectedDefocus()
         self.ctfEstimation(tsId, expDefoci)
 
     def createOutput(self):
+        """ Register, in a new set, the CTF of every tilt series the user estimated in the GUI. The ones without
+        a defocus file are skipped by createOutputStep. """
         suffix = self._getOutputSuffix(SetOfCTFTomoSeries)
         outputSetName = self.OUTPUT_PREFIX + str(suffix)
-        for tsId in self.tsDict.keys():
+        for tsId in self.getInputTsSet().getTSIds():
             self.createOutputStep(tsId, outputSetName)
 
-        self.closeOutputSetsStep()
+        self.closeOutputSetsStep(outputSetName)
 
     def _summary(self):
         summary = []

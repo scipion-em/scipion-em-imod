@@ -23,21 +23,24 @@
 # *
 # **************************************************************************
 import copy
+import os
 import math
 from os.path import exists
 from typing import Union, Tuple, Optional, List, Set
+import mrcfile
 import numpy as np
 
 from pwem import ALIGN_NONE, ALIGN_2D
 from pyworkflow.tests import setupTestProject, DataSet
 from pyworkflow.utils import magentaStr, cyanStr, weakImport
-from tomo.objects import TomoAcquisition, SetOfTiltSeries, SetOfCTFTomoSeries, SetOfLandmarkModels, SetOfTomograms
+from tomo.objects import LandmarkModel, CTFTomoSeries, CTFTomo, TomoAcquisition, SetOfTiltSeries, SetOfCTFTomoSeries, SetOfLandmarkModels, SetOfTomograms
 from tomo.protocols import ProtImportTs, ProtImportTomograms, ProtImportTsCTF
 from tomo.protocols.protocol_base import ProtTomoImportAcquisition
 from tomo.protocols.protocol_import_ctf import ImportChoice
 from tomo.protocols.protocol_import_tomograms import OUTPUT_NAME
 from tomo.tests import RE4_STA_TUTO, DataSetRe4STATuto, TS_03, TS_54, TS_01, TS_43, TS_45
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from imod.tests.streaming_contract import ImodStreamingContract
 from imod.constants import *
 from imod.protocols import *
 from imod.protocols.protocol_base_preprocess import FLOAT_DENSITIES_CHOICES
@@ -1935,3 +1938,173 @@ class TestImodGoldBeadPicker(TestImodBase):
                               expectedSetSize=120,
                               expectedBoxSize=beadDiameter,
                               expectedSRate=tomoSRate)
+
+
+class TestImodTsPreprocessStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodTsNormalization
+
+
+class TestImodDoseFilterStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodDoseFilter
+
+
+class TestImodXRayEraserStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodXraysEraser
+
+
+class TestImodFiducialEraserStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodFiducialEraser
+
+
+class TestImodXcorrAlignmentStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodXcorrPrealignment
+    OUTPUT_STEP = 'createAliTsStep'
+
+    def _programRan(self, prot, tsId):
+        """xftoxg leaves the alignment of every enabled view: the identity here."""
+        os.makedirs(prot._getExtraPath(tsId), exist_ok=True)
+        with open(prot.getExtraOutFile(tsId, ext=PREXG_EXT), 'w') as f:
+            f.write('\n'.join(['1.0 0.0 0.0 1.0 0.0 0.0'] * 3) + '\n')
+
+
+class TestImodEstimateCtfStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodAutomaticCtfEstimation
+    OUTPUT = OUTPUT_CTF_SERIE
+
+    def _programRan(self, prot, tsId):
+        """ctfplotter leaves the defocus of every view (version 2 file)."""
+        os.makedirs(prot._getExtraPath(tsId), exist_ok=True)
+        with open(prot.getExtraOutFile(tsId, ext=DEFOCUS_EXT), 'w') as f:
+            f.write('1\t1\t-30.00\t-30.00\t4500\t2\n2\t2\t0.00\t0.00\t4500\n3\t3\t30.00\t30.00\t4500\n')
+
+
+class TestImodTomoReconstructionStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodTomoReconstruction
+    OUTPUT = OUTPUT_TOMOGRAMS_NAME
+
+    def _programRan(self, prot, tsId):
+        """tilt and trimvol leave the tomogram."""
+        os.makedirs(prot._getExtraPath(tsId), exist_ok=True)
+        with mrcfile.new(prot.getExtraOutFile(tsId, ext=MRC_EXT), overwrite=True) as mrc:
+            mrc.set_data(np.zeros((8, 16, 16), dtype=np.float32))
+
+
+def _writeAlignment(prot, tsId):
+    """What an IMOD alignment leaves for a tilt series of the streaming contract: identity transforms and its
+    tilt angles, as fid.xf and fid.tlt."""
+    os.makedirs(prot._getExtraPath(tsId), exist_ok=True)
+    with open(prot.getExtraOutFile(tsId, suffix="fid", ext=XF_EXT), 'w') as f:
+        f.write('\n'.join(['1.0 0.0 0.0 1.0 0.0 0.0'] * 3) + '\n')
+    with open(prot.getExtraOutFile(tsId, suffix="fid", ext=TLT_EXT), 'w') as f:
+        f.write('-30.0\n0.0\n30.0\n')
+
+
+class TestImodTsAlignmentBRTStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodBRT
+
+    def _programRan(self, prot, tsId):
+        _writeAlignment(prot, tsId)
+
+
+class TestImodGenFiducialModelStreaming(ImodStreamingContract):
+    PROTOCOL = ProtImodFiducialModel
+    OUTPUT = OUTPUT_FIDUCIAL_GAPS_NAME
+    OUTPUT_STEP = 'computeOutputModelsStep'
+
+    def _programRan(self, prot, tsId):
+        """beadtrack leaves the fiducial model with gaps, and model2point its text dump (id, chain, x, y, view)."""
+        os.makedirs(prot._getExtraPath(tsId), exist_ok=True)
+        open(prot.getExtraOutFile(tsId, suffix='gaps', ext=FID_EXT), 'w').close()
+        with open(prot.getExtraOutFile(tsId, suffix='gaps_fid', ext=TXT_EXT), 'w') as f:
+            f.write('\n'.join('%d 1 %d %d %d' % (view + 1, 8 + view, 8, view) for view in range(3)) + '\n')
+
+
+class TestImodTsAlignmentStreaming(ImodStreamingContract):
+    """The landmark models drive this stream: they are kept in step with the tilt series they come from."""
+    PROTOCOL = ProtImodFiducialAlignment
+    INPUT_PARAM = 'inputSetOfLandmarkModels'
+
+    def _newProtocol(self, tilts, closed=True):
+        self.landmarks = None
+        tsSet = self._tsSet('input', tilts, aligned=True, closed=closed).get()
+        self.landmarks = SetOfLandmarkModels(filename=self._newSetFile('landmarks'))
+        self.landmarks.setSetOfTiltSeries(tsSet)
+        self._appendLandmarks(tilts, closed)
+        prot = self.proj.newProtocol(self.PROTOCOL, **self.PARAMS)
+        prot.inputSetOfLandmarkModels.copy(self._publish(self.landmarks))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def _appendLandmarks(self, tilts, close):
+        self.landmarks.enableAppend()
+        for tsId in tilts:
+            self.landmarks.append(LandmarkModel(tsId=tsId, fileName=os.path.join(self.dataDir, '%s.sfid' % tsId)))
+        self.landmarks.setStreamState(self.landmarks.STREAM_CLOSED if close else self.landmarks.STREAM_OPEN)
+        self.landmarks.write()
+
+    def _appendTs(self, name, tilts, enabled=None, close=True):
+        super()._appendTs(name, tilts, enabled=enabled, close=close)
+        if getattr(self, 'landmarks', None) is not None:  # Not while _newProtocol builds the tilt series
+            self._appendLandmarks(tilts, close)
+
+    def _programRan(self, prot, tsId):
+        """tiltalign and model2point leave the alignment, the gap-filled fiducials and their residuals."""
+        _writeAlignment(prot, tsId)
+        with open(prot.getExtraOutFile(tsId, suffix="interpolated", ext=TLT_EXT), 'w') as f:
+            f.write('-30.0\n0.0\n30.0\n')
+        with open(prot.getExtraOutFile(tsId, suffix="noGaps_fid", ext=TXT_EXT), 'w') as f:
+            f.write('\n'.join('10 10 %d' % view for view in range(3)) + '\n')
+        with open(prot.getExtraOutFile(tsId, suffix="resid", ext=TXT_EXT), 'w') as f:
+            f.write('3 residuals\n' + '\n'.join('10 10 %d 0.1 0.2' % view for view in range(3)) + '\n')
+
+
+class TestImodCtfCorrectionStreaming(ImodStreamingContract):
+    """The tilt series are paired with their CTFs: both inputs are kept in step."""
+    PROTOCOL = ProtImodCtfCorrection
+
+    def _newProtocol(self, tilts, closed=True):
+        self.ctfs = None
+        tsSet = self._tsSet('input', tilts, aligned=True, closed=closed).get()
+        self.ctfs = SetOfCTFTomoSeries(filename=self._newSetFile('ctfs'))
+        self.ctfs.setSetOfTiltSeries(tsSet)
+        self._appendCtfs(tsSet, tilts, closed)
+        prot = self.proj.newProtocol(self.PROTOCOL, **self.PARAMS)
+        prot.inputSetOfTiltSeries.copy(self._inputPointer)
+        prot.inputSetOfCtfTomoSeries.copy(self._publish(self.ctfs))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._initialize()
+        return prot
+
+    def _tsSet(self, name, tilts, **kwargs):
+        self._inputPointer = super()._tsSet(name, tilts, **kwargs)
+        return self._inputPointer
+
+    def _appendCtfs(self, tsSet, tilts, close):
+        self.ctfs.enableAppend()
+        for tsId, nTilts in tilts.items():
+            ctfSeries = CTFTomoSeries(tsId=tsId)
+            self.ctfs.append(ctfSeries)
+            for acqOrder in range(1, nTilts + 1):
+                ctfTomo = CTFTomo(index=acqOrder, acqOrder=acqOrder)
+                ctfTomo.setDefocusU(20000.0)
+                ctfTomo.setDefocusV(20000.0)
+                ctfTomo.setDefocusAngle(0.0)
+                ctfSeries.append(ctfTomo)
+            self.ctfs.update(ctfSeries)
+        self.ctfs.setStreamState(self.ctfs.STREAM_CLOSED if close else self.ctfs.STREAM_OPEN)
+        self.ctfs.write()
+
+    def _appendTs(self, name, tilts, enabled=None, close=True):
+        super()._appendTs(name, tilts, enabled=enabled, close=close)
+        if getattr(self, 'ctfs', None) is not None:  # Not while _newProtocol builds the tilt series
+            self._appendCtfs(self._tsSets[name][0], tilts, close)
+
+    def testEveryCorrectedViewKeepsItsOwnDose(self):
+        prot = self._newProtocol({'TS_01': 3})
+        self._publishOutput(prot, 'TS_01')
+
+        outTs = getattr(prot, self.OUTPUT).getFirstItem()
+        self.assertEqual([ti.getAcquisition().getAccumDose() for ti in outTs.iterItems(orderBy='id')], [3.0, 6.0, 9.0],
+                         "The tilt images were published with the dose of another view.")

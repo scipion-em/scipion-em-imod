@@ -25,7 +25,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists
 import pyworkflow.protocol.params as params
 from pwem.convert.headers import setMRCSamplingRate
@@ -34,7 +33,7 @@ from pyworkflow.utils import Message, cyanStr, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import SetOfTiltSeries, TiltSeries, TiltImage
 from imod.protocols import ProtImodBase
-from imod.constants import OUTPUT_TILTSERIES_NAME, IMODFINDBEADS_PROGRAM, CCDERASER_PROGRAM, ODD, EVEN
+from imod.constants import OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME, IMODFINDBEADS_PROGRAM, CCDERASER_PROGRAM, ODD, EVEN
 
 logger = logging.getLogger(__name__)
 
@@ -78,57 +77,25 @@ class ProtImodFiducialEraser(ProtImodBase, ProtStreamingBase):
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
         self._initialize()
-        closeSetStepDeps = []
         inTsSet = self.getInputTsSet()
-        outTsSet = getattr(self, OUTPUT_TILTSERIES_NAME, None)
-        self.readingOutput(outTsSet)
+        self.readingOutput(getattr(self, OUTPUT_TILTSERIES_NAME, None))
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            cInId = self._insertFunctionStep(self.linkTsStep, tsId, prerequisites=[], needsGPU=False)
+            beadsId = self._insertFunctionStep(self.imodfindbeadsStep, tsId, prerequisites=cInId, needsGPU=False)
+            eraserId = self._insertFunctionStep(self.ccderaserStep, tsId, prerequisites=beadsId, needsGPU=False)
+            return self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=eraserId, needsGPU=False)
 
-            if not inTsSet.isStreamOpen() and Counter(self.tsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_TILTSERIES_NAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                cInId = self._insertFunctionStep(self.linkTsStep,
-                                                 ts,
-                                                 prerequisites=[],
-                                                 needsGPU=False)
-                beadsId = self._insertFunctionStep(self.imodfindbeadsStep,
-                                                   ts,
-                                                   prerequisites=cInId,
-                                                   needsGPU=False)
-                eraserId = self._insertFunctionStep(self.ccderaserStep,
-                                                    ts,
-                                                    prerequisites=beadsId,
-                                                    needsGPU=False)
-                createOutputId = self._insertFunctionStep(self.createOutputStep,
-                                                          ts,
-                                                          prerequisites=eraserId,
-                                                          needsGPU=False)
-                closeSetStepDeps.append(createOutputId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-
-                self.refreshStreaming(inTsSet)
+        self._runTsStreaming(inTsSet, scheduleTs, OUTPUT_TILTSERIES_NAME)
 
     # --------------------------- STEPS functions -----------------------------
     def _initialize(self):
         super()._initialize()
 
-    def imodfindbeadsStep(self, ts: TiltSeries):
+    def imodfindbeadsStep(self, tsId: str):
         """This step creates a fiducial model"""
-        tsId = ts.getTsId()
+        ts = self._getInputTs(tsId)
         try:
             logger.info(cyanStr(f'tsId = {tsId} -> Finding the fiducials...'))
             firstTi = ts.getFirstItem()
@@ -146,9 +113,9 @@ class ProtImodFiducialEraser(ProtImodBase, ProtStreamingBase):
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def ccderaserStep(self, ts: TiltSeries):
+    def ccderaserStep(self, tsId: str):
         """This step erase the gold beads from the fiducial model"""
-        tsId = ts.getTsId()
+        ts = self._getInputTs(tsId)
         if tsId not in self.failedItems:
             try:
                 logger.info(cyanStr(f'tsId = {tsId} -> Erasing the gold beads...'))
@@ -186,8 +153,12 @@ class ProtImodFiducialEraser(ProtImodBase, ProtStreamingBase):
                                     f' with the exception -> {e}'))
                 logger.error(traceback.format_exc())
 
-    def createOutputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def createOutputStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
+        if tsId in self._getPublishedTsIds(OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return
@@ -207,19 +178,22 @@ class ProtImodFiducialEraser(ProtImodBase, ProtStreamingBase):
     def _registerOutput(self, ts: TiltSeries, outTsFile: str):
         tsId = ts.getTsId()
         with self._lock:
+            setMRCSamplingRate(outTsFile, ts.getSamplingRate())  # Update the apix value in file header
+            # Tilt-images, every one built before anything is published
+            outTis = []
+            for ti in ts.iterItems():
+                outTi = TiltImage()
+                outTi.copyInfo(ti)
+                outTi.setFileName(outTsFile)
+                self.setTsOddEven(tsId, outTi, binGenerated=True)
+                outTis.append(outTi)
             # Set of tilt-series
             outTsSet = self.getOutputSetOfTS(self.getInputTsSet(pointer=True))
             # Tilt-series
             outTs = TiltSeries()
             outTs.copyInfo(ts)
             outTsSet.append(outTs)
-            setMRCSamplingRate(outTsFile, ts.getSamplingRate())  # Update the apix value in file header
-            # Tilt-images
-            for ti in ts.iterItems():
-                outTi = TiltImage()
-                outTi.copyInfo(ti)
-                outTi.setFileName(outTsFile)
-                self.setTsOddEven(tsId, outTi, binGenerated=True)
+            for outTi in outTis:
                 outTs.append(outTi)
             # Data persistence
             outTs.write()

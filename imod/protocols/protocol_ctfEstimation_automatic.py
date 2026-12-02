@@ -25,7 +25,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists
 from typing import Union
 import pyworkflow.protocol.params as params
@@ -35,7 +34,7 @@ from pyworkflow.utils import Message, cyanStr, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import CTFTomoSeries, SetOfCTFTomoSeries, TiltSeries
 from imod.protocols import ProtImodBase
-from imod.constants import OUTPUT_CTF_SERIE, TLT_EXT, DEFOCUS_EXT, CTFPLOTTER_PROGRAM
+from imod.constants import OUTPUT_CTF_SERIE, OUTPUT_TS_FAILED_NAME, TLT_EXT, DEFOCUS_EXT, CTFPLOTTER_PROGRAM
 
 logger = logging.getLogger(__name__)
 
@@ -284,47 +283,18 @@ class ProtImodAutomaticCtfEstimation(ProtImodBase, ProtStreamingBase):
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
         self._initialize()
-        closeSetStepDeps = []
         expDefoci = self.getExpectedDefocus()
         inTsSet = self.getInputTsSet()
-        outCtfSet = getattr(self, OUTPUT_CTF_SERIE, None)
-        self.readingOutput(outCtfSet)
+        self.readingOutput(getattr(self, OUTPUT_CTF_SERIE, None))
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            convId = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            compId = self._insertFunctionStep(self.ctfEstimation, tsId, expDefoci, prerequisites=convId,
+                                              needsGPU=False)
+            return self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=compId, needsGPU=False)
 
-            if not inTsSet.isStreamOpen() and Counter(self.tsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_CTF_SERIE,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                convId = self._insertFunctionStep(self.convertInputStep,
-                                                  ts,
-                                                  prerequisites=[],
-                                                  needsGPU=False)
-                compId = self._insertFunctionStep(self.ctfEstimation,
-                                                  ts,
-                                                  expDefoci,
-                                                  prerequisites=convId,
-                                                  needsGPU=False)
-                outId = self._insertFunctionStep(self.createOutputStep,
-                                                 ts,
-                                                 prerequisites=compId,
-                                                 needsGPU=False)
-                closeSetStepDeps.append(outId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-
-            self.refreshStreaming(inTsSet)
+        self._runTsStreaming(inTsSet, scheduleTs, OUTPUT_CTF_SERIE)
 
     # --------------------------- STEPS functions -----------------------------
     def _initialize(self):
@@ -332,14 +302,15 @@ class ProtImodAutomaticCtfEstimation(ProtImodBase, ProtStreamingBase):
         self.sRate = tsSet.getSamplingRate()
         self.acq = tsSet.getAcquisition()
 
-    def ctfEstimation(self,
-                      ts: TiltSeries,
-                      expDefoci: dict = None):
+    def convertInStep(self, tsId: str):
+        self.convertInputStep(self._getInputTs(tsId))
+
+    def ctfEstimation(self, tsId: str, expDefoci: dict = None):
         """Run ctfplotter IMOD program"""
-        tsId = ts.getTsId()
         if tsId in self.failedItems:
             return
         try:
+            ts = self._getInputTs(tsId)
             logger.info(cyanStr(f'tsId = {tsId} -> Estimating the CTF...'))
             paramsCtfPlotter = self._genCtfPlotterParams(ts, expDefoci)
             self.runProgram(CTFPLOTTER_PROGRAM, paramsCtfPlotter)
@@ -349,8 +320,12 @@ class ProtImodAutomaticCtfEstimation(ProtImodBase, ProtStreamingBase):
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def createOutputStep(self, ts: TiltSeries, outputSetName=OUTPUT_CTF_SERIE):
-        tsId = ts.getTsId()
+    def createOutputStep(self, tsId: str, outputSetName=OUTPUT_CTF_SERIE):
+        ts = self._getInputTs(tsId)
+        if tsId in self._getPublishedTsIds(outputSetName, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return
