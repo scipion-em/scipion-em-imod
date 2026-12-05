@@ -27,7 +27,6 @@ import logging
 import os
 import sqlite3
 import traceback
-from collections import Counter
 from os.path import exists
 from typing import Union
 import pyworkflow.protocol.params as params
@@ -35,10 +34,9 @@ from imod.convert.convert import fiducialModel2List, fidResidualModel2List
 from imod.protocols.protocol_base_ts_align import ProtImodBaseTsAlign
 from pyworkflow.object import Pointer
 from pyworkflow.protocol import STEPS_PARALLEL, ProtStreamingBase
-from pyworkflow.utils import Message, cyanStr, redStr, yellowStr
+from pyworkflow.utils import Message, cyanStr, redStr, cleanPath
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
-from tomo.objects import (LandmarkModel, SetOfLandmarkModels, SetOfTiltSeries,
-                          TiltSeries)
+from tomo.objects import LandmarkModel, SetOfLandmarkModels, SetOfTiltSeries
 from imod.constants import (TLT_EXT, XF_EXT, FID_EXT, TXT_EXT, XYZ_EXT,
                             MOD_EXT, SFID_EXT, OUTPUT_TILTSERIES_NAME,
                             OUTPUT_FIDUCIAL_NO_GAPS_NAME,
@@ -282,64 +280,24 @@ class ProtImodFiducialAlignment(ProtImodBaseTsAlign, ProtStreamingBase):
 
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
-        closeSetStepDeps = []
-        inSetOfLandmarks = self.getInputSetOfLandmarks()
-        inTsSet = self._getInTsSet()
-        outTsSet = getattr(self, OUTPUT_TILTSERIES_NAME, None)
-        self.readingOutput(outTsSet)
+        self.readingOutput(getattr(self, OUTPUT_TILTSERIES_NAME, None))
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            cInId = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            fidAliId = self._insertFunctionStep(self.computeFiducialAlignmentStep, tsId, prerequisites=cInId,
+                                                needsGPU=False)
+            p2mId = self._insertFunctionStep(self.translateFiducialPointModelStep, tsId, prerequisites=fidAliId,
+                                             needsGPU=False)
+            return self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=p2mId, needsGPU=False)
 
-            if not inSetOfLandmarks.isStreamOpen() and Counter(self.tsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         [OUTPUT_TILTSERIES_NAME, OUTPUT_FIDUCIAL_NO_GAPS_NAME],
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            landmarkModelToProcessDict = {tsId: lMk.clone() for lMk in inSetOfLandmarks.iterItems()
-                                          if (tsId := lMk.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                                          and lMk.getSize() > 0}  # Avoid processing empty landmark models
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, lMk in landmarkModelToProcessDict.items():
-                ts = tsToProcessDict.get(tsId, None)
-                if not ts:
-                    logger.info(yellowStr(f'tsId = {tsId} - no corresponding TS to the landmark model was found...'))
-                    continue
-                cInId = self._insertFunctionStep(self.convertInStep,
-                                                 lMk,
-                                                 ts,
-                                                 prerequisites=[],
-                                                 needsGPU=False)
-                fidAliId = self._insertFunctionStep(self.computeFiducialAlignmentStep,
-                                                    lMk,
-                                                    ts,
-                                                    prerequisites=cInId,
-                                                    needsGPU=False)
-                p2mId = self._insertFunctionStep(self.translateFiducialPointModelStep,
-                                                 tsId,
-                                                 prerequisites=fidAliId,
-                                                 needsGPU=False)
-                cOutId = self._insertFunctionStep(self.createOutputStep,
-                                                  lMk,
-                                                  ts,
-                                                  prerequisites=p2mId,
-                                                  needsGPU=False)
-                closeSetStepDeps.append(cOutId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-
-            self.refreshStreaming(inSetOfLandmarks)
+        # The landmark models drive the stream; their tilt series were computed before them
+        self._runPairedTsStreaming(self.getInputSetOfLandmarks(), self._getInTsSet(), scheduleTs,
+                                   [OUTPUT_TILTSERIES_NAME, OUTPUT_FIDUCIAL_NO_GAPS_NAME], waitOtherClosed=False)
 
     # --------------------------- STEPS functions -----------------------------
-    def convertInStep(self, lMk: LandmarkModel, ts: TiltSeries):
-        tsId = lMk.getTsId()
+    def convertInStep(self, tsId: str):
+        lMk, ts = self._getInputLandmarkModel(tsId), self._getInputTs(tsId)
         self.convertInputStep(ts, ts.getTsPresentAcqOrders())
         if tsId in self.failedItems:
             return
@@ -365,8 +323,8 @@ class ProtImodFiducialAlignment(ProtImodBaseTsAlign, ProtStreamingBase):
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def computeFiducialAlignmentStep(self, lMk: LandmarkModel, ts: TiltSeries):
-        tsId = lMk.getTsId()
+    def computeFiducialAlignmentStep(self, tsId: str):
+        lMk, ts = self._getInputLandmarkModel(tsId), self._getInputTs(tsId)
         if tsId in self.failedItems:
             return
         try:
@@ -429,16 +387,20 @@ class ProtImodFiducialAlignment(ProtImodBaseTsAlign, ProtStreamingBase):
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def createOutputStep(self, lMk: LandmarkModel, ts: TiltSeries):
-        tsId = lMk.getTsId()
+    def createOutputStep(self, tsId: str):
+        lMk, ts = self._getInputLandmarkModel(tsId), self._getInputTs(tsId)
         if tsId in self.failedItems:
             return
         try:
             with self._lock:
+                # Each output is checked on its own: a previous execution of this step, e.g. before a
+                # Continue, may have published the fiducial model but not the tilt series
                 # Fiducial model
-                self.createOutModel(lMk)
+                if tsId not in self._getPublishedTsIds(OUTPUT_FIDUCIAL_NO_GAPS_NAME):
+                    self.createOutModel(lMk)
                 # Tilt-series
-                self.createOutTs(ts, self._getInTsSet(pointer=True))
+                if tsId not in self._getPublishedTsIds(OUTPUT_TILTSERIES_NAME):
+                    self.createOutTs(ts, self._getInTsSet(pointer=True))
 
         except sqlite3.OperationalError:
             # Let the decorator retry
@@ -539,6 +501,14 @@ class ProtImodFiducialAlignment(ProtImodBaseTsAlign, ProtStreamingBase):
     def _getInTsSet(self, pointer: bool = False) -> Union[Pointer, SetOfTiltSeries]:
         return self.getInputSetOfLandmarks().getSetOfTiltSeries(pointer=pointer)
 
+    def getInputTsSet(self, pointer: bool = False) -> Union[Pointer, SetOfTiltSeries]:
+        """ The tilt series come with the landmark models, not from a form parameter. """
+        return self._getInTsSet(pointer=pointer)
+
+    def _getInputLandmarkModel(self, tsId: str) -> LandmarkModel:
+        with self._lock:
+            return self.getInputSetOfLandmarks().getLandmarkModelFromTsId(tsId)
+
     def getTltFilePath(self, tsId) -> str:
         return self.getExtraOutFile(tsId, suffix="interpolated", ext=TLT_EXT)
 
@@ -562,6 +532,8 @@ class ProtImodFiducialAlignment(ProtImodBaseTsAlign, ProtStreamingBase):
                                                                     suffix="resid",
                                                                     ext=TXT_EXT)
 
+                # addLandmark appends: a file left by an earlier attempt would get its landmarks twice
+                cleanPath(landmarkModelNoGapsFilePath)
                 landmarkModelNoGaps = LandmarkModel(tsId=tsId,
                                                     fileName=landmarkModelNoGapsFilePath,
                                                     modelName=fiducialModelNoGapPath,

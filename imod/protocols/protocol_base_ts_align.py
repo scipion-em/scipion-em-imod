@@ -68,13 +68,8 @@ class ProtImodBaseTsAlign(ProtImodBase):
             tiltAngles = formatAngleList(tltFile)
             # Set of tilt-series
             with self._lock:
-                outTsSet = self.getOutputSetOfTS(inTsSetPointer)
-                # Tilt-series
-                outTs = TiltSeries()
-                outTs.copyInfo(ts)
-                outTs.setAlignment2D()
-                outTsSet.append(outTs)
-                # Tilt-images
+                # Tilt-images, every one built before anything is published
+                outTis = []
                 stackIndex = 0
                 for ti in ts.iterItems(orderBy=TiltImage.INDEX_FIELD):
                     outTi = TiltImage()
@@ -87,6 +82,14 @@ class ProtImodBaseTsAlign(ProtImodBase):
                     else:
                         tiltAngle, newTransformArray = self._getTrDataDisabled(ti)
                     self._updateTiltImage(ti, outTi, newTransformArray, tiltAngle)
+                    outTis.append(outTi)
+                outTsSet = self.getOutputSetOfTS(inTsSetPointer)
+                # Tilt-series
+                outTs = TiltSeries()
+                outTs.copyInfo(ts)
+                outTs.setAlignment2D()
+                outTsSet.append(outTs)
+                for outTi in outTis:
                     outTs.append(outTi)
                 # Data persistence
                 outTs.write()

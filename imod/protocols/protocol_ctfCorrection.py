@@ -26,7 +26,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists
 from typing import Set, Tuple
 from imod.protocols.protocol_base import IN_CTF_TOMO_SET
@@ -35,13 +34,14 @@ from pwem import ALIGN_NONE
 import pyworkflow.protocol.params as params
 from pwem.convert.headers import setMRCSamplingRate
 from pyworkflow.protocol import STEPS_PARALLEL, ProtStreamingBase
-from pyworkflow.utils import Message, yellowStr, redStr, cyanStr
+from pyworkflow.utils import Message, redStr, cyanStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import TiltSeries, TiltImage, SetOfTiltSeries, CTFTomoSeries
 from tomo.utils import getPresentAcqOrdersTsAndCtf
 from imod import utils
 from imod.constants import (DEFOCUS_EXT, TLT_EXT, XF_EXT, ODD,
-                            EVEN, OUTPUT_TILTSERIES_NAME, CTF_PHASE_FLIP_PROGRAM, OUTPUT_CTF_SERIE)
+                            EVEN, OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME, CTF_PHASE_FLIP_PROGRAM,
+                            OUTPUT_CTF_SERIE)
 
 logger = logging.getLogger(__name__)
 
@@ -163,65 +163,16 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
 
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
-        closeSetStepDeps = []
         self._initialize()
-        inTsSet = self.getInputTsSet()
         self.readingOutput(getattr(self, OUTPUT_TILTSERIES_NAME, None))
-        inCtfSet = self.getInputCtfSet()
-        self.readingOutput(getattr(self, OUTPUT_TILTSERIES_NAME, None), tsIdListName='ctfTsIdList')
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
-                inCtfTsIds = set(inCtfSet.getTSIds())
-                presentTsIds = inTsIds & inCtfTsIds
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            pidConvert = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            pidProcess = self._insertFunctionStep(self.ctfCorrection, tsId, prerequisites=pidConvert, needsGPU=True)
+            return self._insertFunctionStep(self.createOutputStep, tsId, prerequisites=pidProcess, needsGPU=False)
 
-            if ((not inTsSet.isStreamOpen() and Counter(self.tsIdReadList) == Counter(presentTsIds)) and
-                    (not inCtfSet.isStreamOpen() and Counter(self.ctfTsIdReadList) == Counter(presentTsIds))):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_TILTSERIES_NAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            nonProcessedCtfTsIds = inCtfTsIds - set(self.ctfTsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            ctfToProcessDict = {tsId: ctf.clone(ignoreAttrs=[]) for ctf in inCtfSet.iterItems()
-                                if (tsId := ctf.getTsId()) in nonProcessedCtfTsIds  # Only not processed tsIds
-                                and ctf.getSize() > 0}  # Avoid processing empty CTFs
-            for tsId, ts in tsToProcessDict.items():
-                ctf = ctfToProcessDict.get(tsId, None)
-                if not ctf:
-                    logger.info(yellowStr(f'tsId = {tsId} - no corresponding CTF was found...'))
-                    continue
-                presentAcqOrders = getPresentAcqOrdersTsAndCtf(ts, ctf)
-                pidConvert = self._insertFunctionStep(self.convertInStep,
-                                                      ts,
-                                                      ctf,
-                                                      presentAcqOrders,
-                                                      prerequisites=[],
-                                                      needsGPU=False)
-                pidProcess = self._insertFunctionStep(self.ctfCorrection,
-                                                      ts,
-                                                      prerequisites=pidConvert,
-                                                      needsGPU=True)
-                pidCreateOutput = self._insertFunctionStep(self.createOutputStep,
-                                                           ts,
-                                                           ctf,
-                                                           presentAcqOrders,
-                                                           prerequisites=pidProcess,
-                                                           needsGPU=False)
-                closeSetStepDeps.append(pidCreateOutput)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-                self.ctfTsIdReadList.append(tsId)
-
-            self.refreshStreaming(inTsSet)
-            self.refreshStreaming(inCtfSet)
+        self._runPairedTsStreaming(self.getInputTsSet(), self.getInputCtfSet(), scheduleTs, OUTPUT_TILTSERIES_NAME)
 
     # --------------------------- STEPS functions -----------------------------
     def _initialize(self):
@@ -230,12 +181,9 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
         self.sRate = tsSet.getSamplingRate()
         self.acq = tsSet.getAcquisition()
 
-    def convertInStep(self,
-                      ts: TiltSeries,
-                      ctf: CTFTomoSeries,
-                      presentAcqOrders: Set[int]):
-        tsId = ts.getTsId()
+    def convertInStep(self, tsId: str):
         try:
+            ts, ctf, presentAcqOrders = self._getInputTsAndCtf(tsId)
             self.genTsPaths(tsId)
             # Generate the defocus file
             self._generateDefocusFile(ts, ctf, presentAcqOrders=presentAcqOrders)
@@ -247,10 +195,10 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
             logger.error(redStr(f'{e}'))
             logger.error(traceback.format_exc())
 
-    def ctfCorrection(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def ctfCorrection(self, tsId: str):
         if tsId not in self.failedItems:
             try:
+                ts = self._getInputTs(tsId)
                 logger.info(cyanStr(f'tsId = {tsId}: correcting the CTF...'))
                 paramsCtfPhaseFlip = {
                     "-InputStack": self.getTmpOutFile(tsId),
@@ -292,11 +240,12 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
                                     f'with the exception -> {e}'))
                 logger.error(traceback.format_exc())
 
-    def createOutputStep(self,
-                         ts: TiltSeries,
-                         ctf: CTFTomoSeries,
-                         presentAcqOrders: Set[int]):
-        tsId = ts.getTsId()
+    def createOutputStep(self, tsId: str):
+        ts, ctf, presentAcqOrders = self._getInputTsAndCtf(tsId)
+        if tsId in self._getPublishedTsIds(OUTPUT_TILTSERIES_NAME, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return
@@ -321,14 +270,14 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
                         presentAcqOrders: Set[int],
                         outputFn: str):
         with self._lock:
+            # Tilt-images, every one built before anything is published
+            tiList, angleMin, angleMax = self._processTiltImages(ts, presentAcqOrders, outputFn)
             # Set of tilt-series
             inTsSetPointer = self.getInputTsSet(pointer=True)
             outTsSet = self.getOutputSetOfTS(inTsSetPointer)
             # Tilt-series
             outTs = self._createOutputTiltSeries(ts, presentAcqOrders)
             outTsSet.append(outTs)
-            # Tilt-images
-            tiList, angleMin, angleMax = self._processTiltImages(ts, presentAcqOrders, outputFn)
             self._updateAcquisition(ts, ctf, presentAcqOrders, outTs, tiList, angleMin, angleMax)  # Data persistence
             outTs.write()
             outTsSet.update(outTs)
@@ -338,6 +287,13 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
             self.closeOutputsForStreaming()
 
     # --------------------------- UTILS functions -----------------------------
+    def _getInputTsAndCtf(self, tsId: str) -> Tuple[TiltSeries, CTFTomoSeries, Set[int]]:
+        """ The input tilt series and CTF of tsId, and the acquisition orders present and enabled in both. """
+        ts = self._getInputTs(tsId)
+        with self._lock:
+            ctf = self.getInputCtfSet()[{CTFTomoSeries.TS_ID_FIELD: tsId}]
+        return ts, ctf, getPresentAcqOrdersTsAndCtf(ts, ctf)
+
     def _generateDefocusFile(self,
                              ts: TiltSeries,
                              ctf: CTFTomoSeries,
@@ -372,7 +328,8 @@ class ProtImodCtfCorrection(ProtImodBaseTsAlign, ProtStreamingBase):
             if inTi.getAcquisitionOrder() in presentAcqOrders:
                 outTi = TiltImage()
                 outTi.copyInfo(inTi, copyTM=False)
-                acq = inTi.getAcquisition()
+                # Cloned: iterating would overwrite the acquisition of every tilt image kept in tiList
+                acq = inTi.getAcquisition().clone()
                 acq.setTiltAxisAngle(0.)  # Is interpolated
                 outTi.setAcquisition(acq)
                 outTi.setFileName(outputFn)

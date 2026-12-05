@@ -25,6 +25,7 @@
 # *****************************************************************************
 import logging
 import os
+import traceback
 import numpy as np
 import pyworkflow as pw
 import pyworkflow.protocol.params as params
@@ -65,9 +66,9 @@ class ProtImodEtomo(ProtImodBase):
 
     _label = 'Etomo interactive'
     _possibleOutputs = {
-        OUTPUT_TILTSERIES_NAME: tomoObj.TiltSeries,
-        OUTPUT_PREALI_TILTSERIES_NAME: tomoObj.TiltSeries,
-        OUTPUT_ALI_TILTSERIES_NAME: tomoObj.TiltSeries,
+        OUTPUT_TILTSERIES_NAME: tomoObj.SetOfTiltSeries,
+        OUTPUT_PREALI_TILTSERIES_NAME: tomoObj.SetOfTiltSeries,
+        OUTPUT_ALI_TILTSERIES_NAME: tomoObj.SetOfTiltSeries,
         OUTPUT_TS_COORDINATES_NAME: tomoObj.SetOfTiltSeriesCoordinates,
         OUTPUT_FIDUCIAL_NO_GAPS_NAME: tomoObj.SetOfLandmarkModels,
         "FullTomograms": tomoObj.SetOfTomograms,
@@ -125,11 +126,8 @@ class ProtImodEtomo(ProtImodBase):
         self.createOutput()
 
     def runAllSteps(self, obj):
-        """ Used by the viewer!!"""
-        for item in self.getInputTsSet():
-            if item.getTsId() == obj.getTsId():
-                self.runEtomo(item)
-                break
+        """ Used by the viewer!! It runs in a worker thread: the tilt series is read under the lock. """
+        self.runEtomo(self._getInputTs(obj.getTsId()))
 
     def convertInputStep(self, ts, **kwargs):
         tsId = ts.getTsId()
@@ -196,9 +194,8 @@ class ProtImodEtomo(ProtImodBase):
         if not os.path.exists(edfFilePath):
             self.convertInputStep(ts)
 
-        if ts is not None:
-            params = {"--fg": self.getOutTsFileName(tsId, ext=EDF_EXT)}
-            self.runProgram('etomo', params, cwd=self._getExtraPath(tsId))
+        params = {"--fg": self.getOutTsFileName(tsId, ext=EDF_EXT)}
+        self.runProgram('etomo', params, cwd=self._getExtraPath(tsId))
 
     def createOutput(self):
         inputTS = self.getInputTsSet()
@@ -209,325 +206,347 @@ class ProtImodEtomo(ProtImodBase):
         outputTomos = None  # getattr(self, "FullTomograms", None)
         outputPostProcessTomos = None  # getattr(self, "PostProcessTomograms", None)
         outputSetOfLandmarkModelsNoGaps = None
-        for ts in inputTS:
-            self.inputTiltSeries = ts
-            tsId = ts.getTsId()
+        failedTsIds = []
+        try:
+            for ts in inputTS:
+                try:
+                    self.inputTiltSeries = ts
+                    tsId = ts.getTsId()
 
-            self.debug(f"Registering output for {tsId}.")
+                    self.debug(f"Registering output for {tsId}.")
 
-            """Prealigned tilt-series"""
-            prealiFilePath = self.getExtraOutFile(tsId, suffix="preali", ext=MRC_EXT)
-            if os.path.exists(prealiFilePath):
-                xPrealiDims, newPixSize = self.getNewPixAndDim(prealiFilePath)
-                self.debug(f"{prealiFilePath}: pix = {newPixSize}, dims = {xPrealiDims}")
-                if outputPreAliTs is None:
-                    outputPreAliTs = self._createSetOfTiltSeries(suffix='_prealigned')
-                    outputPreAliTs.copyInfo(inputTS)
-                    outputPreAliTs.setSamplingRate(newPixSize)
-                    outputPreAliTs.setStreamState(Set.STREAM_OPEN)
-                    self._defineOutputs(**{OUTPUT_PREALI_TILTSERIES_NAME: outputPreAliTs})
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                           outputPreAliTs)
-                # else:
-                #     outputPreAliTs.enableAppend()
+                    """Prealigned tilt-series"""
+                    prealiFilePath = self.getExtraOutFile(tsId, suffix="preali", ext=MRC_EXT)
+                    hasPreali = os.path.exists(prealiFilePath)
+                    if hasPreali:
+                        xPrealiDims, newPixSize = self.getNewPixAndDim(prealiFilePath)
+                        self.debug(f"{prealiFilePath}: pix = {newPixSize}, dims = {xPrealiDims}")
+                        if outputPreAliTs is None:
+                            outputPreAliTs = self._createSetOfTiltSeries(suffix='_prealigned')
+                            outputPreAliTs.copyInfo(inputTS)
+                            outputPreAliTs.setSamplingRate(newPixSize)
+                            outputPreAliTs.setStreamState(Set.STREAM_OPEN)
+                            self._defineOutputs(**{OUTPUT_PREALI_TILTSERIES_NAME: outputPreAliTs})
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                   outputPreAliTs)
+                        # else:
+                        #     outputPreAliTs.enableAppend()
 
-                newTs = TiltSeries()
-                newTs.copyInfo(ts)
-                newTs.setInterpolated(True)
-                outputPreAliTs.append(newTs)
+                        newTs = TiltSeries()
+                        newTs.copyInfo(ts)
+                        newTs.setInterpolated(True)
+                        outputPreAliTs.append(newTs)
 
-                # Getting the excluded views in order to disable the
-                # prealigned tilt-series
-                xcorrFn = self._getExtraPath(tsId, 'xcorr.com')
-                excludedViewList = self.getExcludedViewList(xcorrFn,
-                                                            reservedWord='SkipViews')
-                self.debug(f"Excluding views for xcorr: {excludedViewList}")
+                        # Getting the excluded views in order to disable the
+                        # prealigned tilt-series
+                        xcorrFn = self._getExtraPath(tsId, 'xcorr.com')
+                        excludedViewList = self.getExcludedViewList(xcorrFn,
+                                                                    reservedWord='SkipViews')
+                        self.debug(f"Excluding views for xcorr: {excludedViewList}")
 
-                for tiltImage in ts.iterItems(iterate=False):
-                    newTi = tiltImage.clone()
-                    newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
-                    newTi.setAcquisition(tiltImage.getAcquisition())
-                    newTi.setOddEven([])
-                    sliceIndex = newTi.getIndex()
-                    newTi.setLocation(sliceIndex, prealiFilePath)
-                    if sliceIndex in excludedViewList:
-                        newTi.setEnabled(False)
-                    newTs.append(newTi)
+                        for tiltImage in ts.iterItems(iterate=False):
+                            newTi = tiltImage.clone()
+                            newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
+                            newTi.setAcquisition(tiltImage.getAcquisition())
+                            newTi.setOddEven([])
+                            sliceIndex = newTi.getIndex()
+                            newTi.setLocation(sliceIndex, prealiFilePath)
+                            if sliceIndex in excludedViewList:
+                                newTi.setEnabled(False)
+                            newTs.append(newTi)
 
-                newTs.setDim(xPrealiDims)
+                        newTs.setDim(xPrealiDims)
 
-                outputPreAliTs.update(newTs)
-                outputPreAliTs.write()
+                        outputPreAliTs.update(newTs)
+                        outputPreAliTs.write()
 
-            """Aligned tilt-series"""
-            aligFilePath = self.getExtraOutFile(tsId, suffix="ali", ext=MRC_EXT)
-            if os.path.exists(aligFilePath):
-                aliDims, newPixSize = self.getNewPixAndDim(aligFilePath)
-                self.debug(f"{aligFilePath}: pix = {newPixSize}, dims = {aliDims}")
+                    """Aligned tilt-series"""
+                    aligFilePath = self.getExtraOutFile(tsId, suffix="ali", ext=MRC_EXT)
+                    hasAli = os.path.exists(aligFilePath)
+                    if hasAli:
+                        aliDims, newPixSize = self.getNewPixAndDim(aligFilePath)
+                        self.debug(f"{aligFilePath}: pix = {newPixSize}, dims = {aliDims}")
 
-                if outputAliTs is None:
-                    outputAliTs = self._createSetOfTiltSeries(suffix='_aligned')
-                    outputAliTs.copyInfo(inputTS)
-                    outputAliTs.setSamplingRate(newPixSize)
-                    outputAliTs.setStreamState(Set.STREAM_OPEN)
-                    outputAliTs.write()
-                    self._defineOutputs(**{OUTPUT_ALI_TILTSERIES_NAME: outputAliTs})
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                           outputAliTs)
-                # else:
-                #     outputAliTs.enableAppend()
+                        if outputAliTs is None:
+                            outputAliTs = self._createSetOfTiltSeries(suffix='_aligned')
+                            outputAliTs.copyInfo(inputTS)
+                            outputAliTs.setSamplingRate(newPixSize)
+                            outputAliTs.setStreamState(Set.STREAM_OPEN)
+                            outputAliTs.write()
+                            self._defineOutputs(**{OUTPUT_ALI_TILTSERIES_NAME: outputAliTs})
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                   outputAliTs)
+                        # else:
+                        #     outputAliTs.enableAppend()
 
-                newTs = TiltSeries()
-                newTs.copyInfo(ts)
-                newTs.setInterpolated(True)
-                outputAliTs.append(newTs)
+                        newTs = TiltSeries()
+                        newTs.copyInfo(ts)
+                        newTs.setInterpolated(True)
+                        outputAliTs.append(newTs)
 
-                tltList = self.getNewTiltAngles(tsId)
+                        tltList = self.getNewTiltAngles(tsId)
 
-                # Getting the excluded views in order to disable in the
-                # aligned tilt-series
-                alignFn = self._getExtraPath(tsId, 'align.com')
-                excludedViewList = self.getExcludedViewList(alignFn,
-                                                            reservedWord='ExcludeList')
-                self.debug(f"Excluding views for align: {excludedViewList}")
+                        # Getting the excluded views in order to disable in the
+                        # aligned tilt-series
+                        alignFn = self._getExtraPath(tsId, 'align.com')
+                        excludedViewList = self.getExcludedViewList(alignFn,
+                                                                    reservedWord='ExcludeList')
+                        self.debug(f"Excluding views for align: {excludedViewList}")
 
-                for tiltImage in ts.iterItems(iterate=False):
-                    newTi = tiltImage.clone()
-                    newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
+                        for tiltImage in ts.iterItems(iterate=False):
+                            newTi = tiltImage.clone()
+                            newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
 
-                    acq = tiltImage.getAcquisition()
-                    acq.setTiltAxisAngle(0.)
-                    newTi.setAcquisition(acq)
+                            acq = tiltImage.getAcquisition()
+                            acq.setTiltAxisAngle(0.)
+                            newTi.setAcquisition(acq)
 
-                    newTi.setOddEven([])
-                    sliceIndex = newTi.getIndex()
-                    newTi.setLocation(sliceIndex, aligFilePath)
-                    if tltList is not None:
-                        newTi.setTiltAngle(float(tltList[sliceIndex - 1]))
-                    if sliceIndex in excludedViewList:
-                        newTi.setEnabled(False)
-                    newTs.append(newTi)
+                            newTi.setOddEven([])
+                            sliceIndex = newTi.getIndex()
+                            newTi.setLocation(sliceIndex, aligFilePath)
+                            if tltList is not None:
+                                newTi.setTiltAngle(float(tltList[sliceIndex - 1]))
+                            if sliceIndex in excludedViewList:
+                                newTi.setEnabled(False)
+                            newTs.append(newTi)
 
-                acq = newTs.getAcquisition()
-                acq.setTiltAxisAngle(0.)  # 0 because TS is aligned
-                newTs.setAcquisition(acq)
-                newTs.setDim(aliDims)
+                        acq = newTs.getAcquisition()
+                        acq.setTiltAxisAngle(0.)  # 0 because TS is aligned
+                        newTs.setAcquisition(acq)
+                        newTs.setDim(aliDims)
 
-                outputAliTs.update(newTs)
-                outputAliTs.write()
+                        outputAliTs.update(newTs)
+                        outputAliTs.write()
 
-            """Original tilt-series with alignment information"""
-            inFilePath = self.getExtraOutFile(tsId, ext=MRC_EXT)
-            tmFilePath = self.getExtraOutFile(tsId, suffix="fid", ext=XF_EXT)
+                    """Original tilt-series with alignment information"""
+                    inFilePath = self.getExtraOutFile(tsId, ext=MRC_EXT)
+                    tmFilePath = self.getExtraOutFile(tsId, suffix="fid", ext=XF_EXT)
 
-            # input TS were renamed by etomo when "using fixed stack"
-            if os.path.exists(inFilePath) and os.path.exists(tmFilePath):
+                    # input TS were renamed by etomo when "using fixed stack"
+                    if os.path.exists(inFilePath) and os.path.exists(tmFilePath):
 
-                if outputTs is None:
-                    outputTs = self._createSetOfTiltSeries(suffix='_orig')
-                    outputTs.copyInfo(inputTS)
-                    outputTs.setStreamState(Set.STREAM_OPEN)
-                    self._defineOutputs(**{OUTPUT_TILTSERIES_NAME: outputTs})
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                               outputTs)
-                # else:
-                #     outputTs.enableAppend()
+                        if outputTs is None:
+                            outputTs = self._createSetOfTiltSeries(suffix='_orig')
+                            outputTs.copyInfo(inputTS)
+                            outputTs.setStreamState(Set.STREAM_OPEN)
+                            self._defineOutputs(**{OUTPUT_TILTSERIES_NAME: outputTs})
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                       outputTs)
+                        # else:
+                        #     outputTs.enableAppend()
 
-                newTs = TiltSeries()
-                newTs.copyInfo(ts)
-                outputTs.append(newTs)
+                        newTs = TiltSeries()
+                        newTs.copyInfo(ts)
+                        outputTs.append(newTs)
 
-                tltList = self.getNewTiltAngles(tsId)
+                        tltList = self.getNewTiltAngles(tsId)
 
-                # Getting the excluded views in order to disable in the
-                # aligned tilt-series
-                alignFn = self._getExtraPath(tsId, 'align.com')
-                excludedViewList = self.getExcludedViewList(alignFn,
-                                                            reservedWord='ExcludeList')
-                self.debug(f"Excluding views for align: {excludedViewList}")
+                        # Getting the excluded views in order to disable in the
+                        # aligned tilt-series
+                        alignFn = self._getExtraPath(tsId, 'align.com')
+                        excludedViewList = self.getExcludedViewList(alignFn,
+                                                                    reservedWord='ExcludeList')
+                        self.debug(f"Excluding views for align: {excludedViewList}")
 
-                newTransformationMatricesList = readXfFile(tmFilePath)
+                        newTransformationMatricesList = readXfFile(tmFilePath)
 
-                if self.applyAlignment:
-                    # input TS were interpolated during the convertInputStep,
-                    # etomo was run on interpolated TS. So we have to save both alignments
-                    doMatrixMultiplication = True
-                else:
-                    # input TS might have alignment, but it was ignored.
-                    # we have to save only etomo alignment, replacing any previous one
-                    doMatrixMultiplication = False
+                        if self.applyAlignment:
+                            # input TS were interpolated during the convertInputStep,
+                            # etomo was run on interpolated TS. So we have to save both alignments
+                            doMatrixMultiplication = True
+                        else:
+                            # input TS might have alignment, but it was ignored.
+                            # we have to save only etomo alignment, replacing any previous one
+                            doMatrixMultiplication = False
 
-                for index, tiltImage in enumerate(ts):
-                    newTi = tiltImage.clone()
-                    newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
-                    acq = tiltImage.getAcquisition()
-                    newTi.setAcquisition(acq)
-                    sliceIndex = newTi.getIndex()
-                    newTi.setLocation(sliceIndex, inFilePath)
-                    if tltList is not None:
-                        newTi.setTiltAngle(float(tltList[sliceIndex - 1]))
-                    if sliceIndex in excludedViewList:
-                        newTi.setEnabled(False)
+                        for index, tiltImage in enumerate(ts):
+                            newTi = tiltImage.clone()
+                            newTi.copyInfo(tiltImage, copyId=True, copyTM=False)
+                            acq = tiltImage.getAcquisition()
+                            newTi.setAcquisition(acq)
+                            sliceIndex = newTi.getIndex()
+                            newTi.setLocation(sliceIndex, inFilePath)
+                            if tltList is not None:
+                                newTi.setTiltAngle(float(tltList[sliceIndex - 1]))
+                            if sliceIndex in excludedViewList:
+                                newTi.setEnabled(False)
 
-                    transform = Transform()
-                    newTransform = newTransformationMatricesList[:, :, index]
-                    newTransformArray = np.array(newTransform)
+                            transform = Transform()
+                            newTransform = newTransformationMatricesList[:, :, index]
+                            newTransformArray = np.array(newTransform)
 
-                    if doMatrixMultiplication:
-                        previousTransform = tiltImage.getTransform().getMatrix()
-                        previousTransformArray = np.array(previousTransform)
-                        outputTransformMatrix = np.matmul(newTransformArray, previousTransformArray)
-                        transform.setMatrix(outputTransformMatrix)
-                    else:
-                        transform.setMatrix(newTransformArray)
+                            if doMatrixMultiplication:
+                                previousTransform = tiltImage.getTransform().getMatrix()
+                                previousTransformArray = np.array(previousTransform)
+                                outputTransformMatrix = np.matmul(newTransformArray, previousTransformArray)
+                                transform.setMatrix(outputTransformMatrix)
+                            else:
+                                transform.setMatrix(newTransformArray)
 
-                    newTi.setTransform(transform)
-                    newTs.append(newTi)
+                            newTi.setTransform(transform)
+                            newTs.append(newTi)
 
-                outputTs.update(newTs)
-                outputTs.write()
+                        outputTs.update(newTs)
+                        outputTs.write()
 
-            """Output set of coordinates 3D (associated to the aligned tilt-series)"""
-            coordFilePath = self.getExtraOutFile(tsId, suffix='fid', ext=XYZ_EXT)
-            coordFilePath = coordFilePath.replace("_fid", "fid")  # due to etomo bug
+                    """Output set of coordinates 3D (associated to the aligned tilt-series)"""
+                    coordFilePath = self.getExtraOutFile(tsId, suffix='fid', ext=XYZ_EXT)
+                    coordFilePath = coordFilePath.replace("_fid", "fid")  # due to etomo bug
 
-            if os.path.exists(coordFilePath) and outputAliTs is not None:
-                if outputTSCoords is None:
-                    outputTSCoords = tomoObj.SetOfTiltSeriesCoordinates.create(self._getPath(),
-                                                                               suffix='Fiducials3D')
-                    outputTSCoords.setSetOfTiltSeries(outputAliTs)
-                    outputTSCoords.setStreamState(Set.STREAM_OPEN)
-                    self._defineOutputs(**{OUTPUT_TS_COORDINATES_NAME: outputTSCoords})
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                               outputTSCoords)
-                # else:
-                #     outputTSCoords.enableAppend()
+                    # The coordinates refer to the aligned tilt series: only if this one has it
+                    if os.path.exists(coordFilePath) and hasAli:
+                        if outputTSCoords is None:
+                            outputTSCoords = tomoObj.SetOfTiltSeriesCoordinates.create(self._getPath(),
+                                                                                       suffix='Fiducials3D')
+                            outputTSCoords.setSetOfTiltSeries(outputAliTs)
+                            outputTSCoords.setStreamState(Set.STREAM_OPEN)
+                            self._defineOutputs(**{OUTPUT_TS_COORDINATES_NAME: outputTSCoords})
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                       outputTSCoords)
+                        # else:
+                        #     outputTSCoords.enableAppend()
 
-                coordList, _, _ = self.format3DCoordinatesList(coordFilePath)
+                        coordList, _, _ = self.format3DCoordinatesList(coordFilePath)
 
-                for element in coordList:
-                    newCoord3D = tomoObj.TiltSeriesCoordinate()
-                    newCoord3D.setTsId(tsId)
-                    self.debug(f"Setting tilt series coordinate x, y, z: {element}")
-                    newCoord3D.setX(element[0])
-                    newCoord3D.setY(element[1])
-                    newCoord3D.setZ(element[2])
+                        for element in coordList:
+                            newCoord3D = tomoObj.TiltSeriesCoordinate()
+                            newCoord3D.setTsId(tsId)
+                            self.debug(f"Setting tilt series coordinate x, y, z: {element}")
+                            newCoord3D.setX(element[0])
+                            newCoord3D.setY(element[1])
+                            newCoord3D.setZ(element[2])
 
-                    outputTSCoords.append(newCoord3D)
-                    outputTSCoords.update(newCoord3D)
+                            outputTSCoords.append(newCoord3D)
+                            outputTSCoords.update(newCoord3D)
 
-                outputTSCoords.write()
+                        outputTSCoords.write()
 
-            """Landmark models with no gaps"""
-            modelFilePath = self.getExtraOutFile(tsId, suffix="nogaps", ext=FID_EXT)
-            residFilePath = self.getExtraOutFile(tsId, ext=RESID_EXT)
+                    """Landmark models with no gaps"""
+                    modelFilePath = self.getExtraOutFile(tsId, suffix="nogaps", ext=FID_EXT)
+                    residFilePath = self.getExtraOutFile(tsId, ext=RESID_EXT)
 
-            if os.path.exists(modelFilePath) and os.path.exists(residFilePath):
-                modelFilePathTxt = self.getExtraOutFile(tsId, suffix="nogaps_fid",
-                                                        ext=TXT_EXT)
+                    # The landmark models refer to the prealigned tilt series: only if this one has it
+                    if not hasPreali and os.path.exists(modelFilePath):
+                        logger.warning(pwutils.yellowStr(f'tsId = {tsId} -> its landmark model is not registered: '
+                                                         f'there is no prealigned tilt series to refer to.'))
+                    elif os.path.exists(modelFilePath) and os.path.exists(residFilePath):
+                        modelFilePathTxt = self.getExtraOutFile(tsId, suffix="nogaps_fid",
+                                                                ext=TXT_EXT)
 
-                paramsModel2Point = {
-                    '-InputFile': modelFilePath,
-                    '-OutputFile': modelFilePathTxt
-                }
-                self.runProgram('model2point', paramsModel2Point)
+                        paramsModel2Point = {
+                            '-InputFile': modelFilePath,
+                            '-OutputFile': modelFilePathTxt
+                        }
+                        self.runProgram('model2point', paramsModel2Point)
 
-                outputSetOfLandmarkModelsNoGaps = self.getOutputFiducialModel(outputPreAliTs, forceNew=outputSetOfLandmarkModelsNoGaps is None)
+                        outputSetOfLandmarkModelsNoGaps = self.getOutputFiducialModel(outputPreAliTs, forceNew=outputSetOfLandmarkModelsNoGaps is None)
 
-                fiducialNoGapList = fiducialModel2List(modelFilePathTxt)
+                        fiducialNoGapList = fiducialModel2List(modelFilePathTxt)
 
-                landmarkModelNoGapsFilePath = self.getExtraOutFile(tsId, suffix="nogaps",
-                                                                   ext=SFID_EXT)
-                fiducialNoGapsResidList = fidResidualModel2List(residFilePath)
-                landmarkModelNoGaps = tomoObj.LandmarkModel(tsId=tsId,
-                                                            fileName=landmarkModelNoGapsFilePath,
-                                                            modelName=modelFilePath,
-                                                            size=self.markersDiameter.get() * 10 / ts.getSamplingRate())
+                        landmarkModelNoGapsFilePath = self.getExtraOutFile(tsId, suffix="nogaps",
+                                                                           ext=SFID_EXT)
+                        fiducialNoGapsResidList = fidResidualModel2List(residFilePath)
+                        # addLandmark appends: a file left by an earlier launch would get its landmarks twice
+                        pwutils.cleanPath(landmarkModelNoGapsFilePath)
+                        landmarkModelNoGaps = tomoObj.LandmarkModel(tsId=tsId,
+                                                                    fileName=landmarkModelNoGapsFilePath,
+                                                                    modelName=modelFilePath,
+                                                                    size=self.markersDiameter.get() * 10 / ts.getSamplingRate())
 
-                prevTiltIm = 0
-                chainId = 0
-                indexFake = 0
-                for fiducial in fiducialNoGapList:
-                    if int(float(fiducial[2])) <= prevTiltIm:
-                        chainId += 1
-                    prevTiltIm = int(float(fiducial[2]))
-                    if (indexFake < len(fiducialNoGapsResidList) and
-                            fiducial[2] == fiducialNoGapsResidList[indexFake][2]):
-                        landmarkModelNoGaps.addLandmark(xCoor=fiducial[0],
-                                                        yCoor=fiducial[1],
-                                                        tiltIm=fiducial[2],
-                                                        chainId=chainId,
-                                                        xResid=fiducialNoGapsResidList[indexFake][3],
-                                                        yResid=fiducialNoGapsResidList[indexFake][4])
-                        indexFake += 1
-                    else:
-                        landmarkModelNoGaps.addLandmark(xCoor=fiducial[0],
-                                                        yCoor=fiducial[1],
-                                                        tiltIm=fiducial[2],
-                                                        chainId=chainId,
-                                                        xResid='0',
-                                                        yResid='0')
+                        prevTiltIm = 0
+                        chainId = 0
+                        indexFake = 0
+                        for fiducial in fiducialNoGapList:
+                            if int(float(fiducial[2])) <= prevTiltIm:
+                                chainId += 1
+                            prevTiltIm = int(float(fiducial[2]))
+                            if (indexFake < len(fiducialNoGapsResidList) and
+                                    fiducial[2] == fiducialNoGapsResidList[indexFake][2]):
+                                landmarkModelNoGaps.addLandmark(xCoor=fiducial[0],
+                                                                yCoor=fiducial[1],
+                                                                tiltIm=fiducial[2],
+                                                                chainId=chainId,
+                                                                xResid=fiducialNoGapsResidList[indexFake][3],
+                                                                yResid=fiducialNoGapsResidList[indexFake][4])
+                                indexFake += 1
+                            else:
+                                landmarkModelNoGaps.addLandmark(xCoor=fiducial[0],
+                                                                yCoor=fiducial[1],
+                                                                tiltIm=fiducial[2],
+                                                                chainId=chainId,
+                                                                xResid='0',
+                                                                yResid='0')
 
-                outputSetOfLandmarkModelsNoGaps.append(landmarkModelNoGaps)
-                outputSetOfLandmarkModelsNoGaps.write()
+                        outputSetOfLandmarkModelsNoGaps.append(landmarkModelNoGaps)
+                        outputSetOfLandmarkModelsNoGaps.write()
 
-            """Full reconstructed tomogram"""
-            reconstructTomoFilePath = self.getExtraOutFile(tsId, suffix="full_rec",
-                                                           ext=MRC_EXT)
-            if os.path.exists(reconstructTomoFilePath):
-                tomoDims, newPixSize = self.getNewPixAndDim(reconstructTomoFilePath)
-                self.debug(f"{reconstructTomoFilePath}: pix = {newPixSize}, dims = {tomoDims}")
-                if outputTomos is None:
-                    outputTomos = self._createSetOfTomograms(suffix='_raw')
-                    outputTomos.copyInfo(inputTS)
-                    outputTomos.setSamplingRate(newPixSize)
-                    outputTomos.setStreamState(Set.STREAM_OPEN)
-                    self._defineOutputs(FullTomograms=outputTomos)
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                               outputTomos)
-                # else:
-                #     outputTomos.enableAppend()
+                    """Full reconstructed tomogram"""
+                    reconstructTomoFilePath = self.getExtraOutFile(tsId, suffix="full_rec",
+                                                                   ext=MRC_EXT)
+                    if os.path.exists(reconstructTomoFilePath):
+                        tomoDims, newPixSize = self.getNewPixAndDim(reconstructTomoFilePath)
+                        self.debug(f"{reconstructTomoFilePath}: pix = {newPixSize}, dims = {tomoDims}")
+                        if outputTomos is None:
+                            outputTomos = self._createSetOfTomograms(suffix='_raw')
+                            outputTomos.copyInfo(inputTS)
+                            outputTomos.setSamplingRate(newPixSize)
+                            outputTomos.setStreamState(Set.STREAM_OPEN)
+                            self._defineOutputs(FullTomograms=outputTomos)
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                       outputTomos)
+                        # else:
+                        #     outputTomos.enableAppend()
 
-                newTomogram = tomoObj.Tomogram()
-                newTomogram.setLocation(reconstructTomoFilePath)
-                newTomogram.setTsId(tsId)
-                newTomogram.setSamplingRate(newPixSize)
-                # Set default tomogram origin
-                newTomogram.setOrigin(newOrigin=None)
+                        newTomogram = tomoObj.Tomogram()
+                        newTomogram.setLocation(reconstructTomoFilePath)
+                        newTomogram.setTsId(tsId)
+                        newTomogram.setSamplingRate(newPixSize)
+                        # Set default tomogram origin
+                        newTomogram.setOrigin(newOrigin=None)
 
-                outputTomos.append(newTomogram)
-                outputTomos.write()
+                        outputTomos.append(newTomogram)
+                        outputTomos.write()
 
-            """Post-processed reconstructed tomogram"""
-            posprocessedRecTomoFilePath = self.getExtraOutFile(tsId, suffix="rec",
-                                                               ext=MRC_EXT)
-            if os.path.exists(posprocessedRecTomoFilePath):
-                tomoDims, newPixSize = self.getNewPixAndDim(posprocessedRecTomoFilePath)
-                self.debug(f"{posprocessedRecTomoFilePath}: pix = {newPixSize}, dims = {tomoDims}")
-                if outputPostProcessTomos is None:
-                    outputPostProcessTomos = self._createSetOfTomograms()
-                    outputPostProcessTomos.copyInfo(inputTS)
-                    outputPostProcessTomos.setSamplingRate(newPixSize)
-                    outputPostProcessTomos.setStreamState(Set.STREAM_OPEN)
-                    self._defineOutputs(PostProcessTomograms=outputPostProcessTomos)
-                    self._defineSourceRelation(self.getInputTsSet(pointer=True),
-                                               outputPostProcessTomos)
-                # else:
-                #     outputPostProcessTomos.enableAppend()
+                    """Post-processed reconstructed tomogram"""
+                    posprocessedRecTomoFilePath = self.getExtraOutFile(tsId, suffix="rec",
+                                                                       ext=MRC_EXT)
+                    if os.path.exists(posprocessedRecTomoFilePath):
+                        tomoDims, newPixSize = self.getNewPixAndDim(posprocessedRecTomoFilePath)
+                        self.debug(f"{posprocessedRecTomoFilePath}: pix = {newPixSize}, dims = {tomoDims}")
+                        if outputPostProcessTomos is None:
+                            outputPostProcessTomos = self._createSetOfTomograms()
+                            outputPostProcessTomos.copyInfo(inputTS)
+                            outputPostProcessTomos.setSamplingRate(newPixSize)
+                            outputPostProcessTomos.setStreamState(Set.STREAM_OPEN)
+                            self._defineOutputs(PostProcessTomograms=outputPostProcessTomos)
+                            self._defineSourceRelation(self.getInputTsSet(pointer=True),
+                                                       outputPostProcessTomos)
+                        # else:
+                        #     outputPostProcessTomos.enableAppend()
 
-                newTomogram = tomoObj.Tomogram()
-                newTomogram.setLocation(posprocessedRecTomoFilePath)
-                newTomogram.setTsId(tsId)
-                newTomogram.setSamplingRate(newPixSize)
+                        newTomogram = tomoObj.Tomogram()
+                        newTomogram.setLocation(posprocessedRecTomoFilePath)
+                        newTomogram.setTsId(tsId)
+                        newTomogram.setSamplingRate(newPixSize)
 
-                # Set default tomogram origin
-                newTomogram.setOrigin(newOrigin=None)
+                        # Set default tomogram origin
+                        newTomogram.setOrigin(newOrigin=None)
 
-                outputPostProcessTomos.append(newTomogram)
-                outputPostProcessTomos.write()
+                        outputPostProcessTomos.append(newTomogram)
+                        outputPostProcessTomos.write()
+                except Exception as e:
+                    # A tilt series that cannot be registered must not leave out the others
+                    failedTsIds.append(ts.getTsId())
+                    logger.error(pwutils.redStr(f'tsId = {ts.getTsId()} -> Unable to register the outputs '
+                                                f'with exception {e}. Skipping... '))
+                    logger.error(traceback.format_exc())
+        finally:
+            self.inputTiltSeries = None  # This temp variable is persisted,even keeping the ID received when saving it as part of the set.
+            self._closeOutputSet()
 
-        self.inputTiltSeries = None  # This temp variable is persisted,even keeping the ID received when saving it as part of the set.
-        self._closeOutputSet()
+        if failedTsIds and not any(True for _ in self.iterOutputAttributes()):
+            raise Exception(f'The outputs could not be registered for any of the tilt series {failedTsIds}; '
+                            f'see the errors above.')
 
     # --------------------------- UTILS functions -----------------------------
     @staticmethod

@@ -25,7 +25,6 @@
 # *****************************************************************************
 import logging
 import traceback
-from collections import Counter
 from os.path import exists, abspath
 import pyworkflow.protocol.params as params
 from imod.convert.convert import fiducialModel2List
@@ -33,7 +32,7 @@ from imod.protocols.protocol_base_ts_align import ProtImodBaseTsAlign
 from imod.protocols.protocol_base_xcorr_fidmodel import ProtImodBaseXcorrFidModel
 import pyworkflow.utils.path as path
 from imod.constants import (TLT_EXT, XF_EXT, FID_EXT, TXT_EXT, SEED_EXT,
-                            SFID_EXT, OUTPUT_FIDUCIAL_GAPS_NAME,
+                            SFID_EXT, OUTPUT_FIDUCIAL_GAPS_NAME, OUTPUT_TS_FAILED_NAME,
                             FIDUCIAL_MODEL, PATCH_TRACKING, PT_FRACTIONAL_OVERLAP, PT_NUM_PATCHES, AUTOFIDSEED_PROGRAM,
                             BEADTRACK_PROGRAM, IMODCHOPCONTS_PROGRAM, MODEL2POINT_PROGRAM)
 from imod.protocols.protocol_xCorrPrealignment import TILT_XCORR_PROGRAM
@@ -194,65 +193,23 @@ class ProtImodFiducialModel(ProtImodBaseTsAlign, ProtImodBaseXcorrFidModel, Prot
     # -------------------------- INSERT steps functions -----------------------
     def stepsGeneratorStep(self) -> None:
         self._initialize()
-        closeSetStepDeps = []
         inTsSet = self.getInputTsSet()
-        outTsSet = getattr(self, OUTPUT_FIDUCIAL_GAPS_NAME, None)
-        self.readingOutput(outTsSet)
+        self.readingOutput(getattr(self, OUTPUT_FIDUCIAL_GAPS_NAME, None))
 
-        while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
+        def scheduleTs(tsId: str) -> int:
+            # Only persistable arguments: Continue rebuilds the steps from them
+            pId = self._insertFunctionStep(self.convertInStep, tsId, prerequisites=[], needsGPU=False)
+            if self.typeOfModel.get() == FIDUCIAL_MODEL:
+                pId = self._insertFunctionStep(self.generateFiducialSeedStep, tsId, prerequisites=pId, needsGPU=False)
+                pId = self._insertFunctionStep(self.generateFiducialModelStep, tsId, prerequisites=pId, needsGPU=False)
+            else:
+                pId = self._insertFunctionStep(self.xcorrStep, tsId, prerequisites=pId, needsGPU=False)
+                pId = self._insertFunctionStep(self.chopcontsStep, tsId, prerequisites=pId, needsGPU=False)
+            pId = self._insertFunctionStep(self.translateFiducialPointModelStep, tsId, prerequisites=pId,
+                                           needsGPU=False)
+            return self._insertFunctionStep(self.computeOutputModelsStep, tsId, prerequisites=pId, needsGPU=False)
 
-            if not inTsSet.isStreamOpen() and Counter(self.tsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         OUTPUT_FIDUCIAL_GAPS_NAME,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
-                break
-
-            nonProcessedTsIds = inTsIds - set(self.tsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                pId = self._insertFunctionStep(self.convertInStep,
-                                               ts,
-                                               prerequisites=[],
-                                               needsGPU=False)
-
-                if self.typeOfModel.get() == FIDUCIAL_MODEL:
-                    pId = self._insertFunctionStep(self.generateFiducialSeedStep,
-                                                   ts,
-                                                   prerequisites=pId,
-                                                   needsGPU=False)
-                    pId = self._insertFunctionStep(self.generateFiducialModelStep,
-                                                   ts,
-                                                   prerequisites=pId,
-                                                   needsGPU=False)
-                else:
-                    pId = self._insertFunctionStep(self.xcorrStep,
-                                                   tsId,
-                                                   prerequisites=pId,
-                                                   needsGPU=False)
-                    pId = self._insertFunctionStep(self.chopcontsStep,
-                                                   tsId,
-                                                   prerequisites=pId,
-                                                   needsGPU=False)
-
-                pId = self._insertFunctionStep(self.translateFiducialPointModelStep,
-                                               tsId,
-                                               prerequisites=pId,
-                                               needsGPU=False)
-                pId = self._insertFunctionStep(self.computeOutputModelsStep,
-                                               ts,
-                                               prerequisites=pId,
-                                               needsGPU=False)
-                closeSetStepDeps.append(pId)
-                logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
-                self.tsIdReadList.append(tsId)
-
-            self.refreshStreaming(inTsSet)
+        self._runTsStreaming(inTsSet, scheduleTs, OUTPUT_FIDUCIAL_GAPS_NAME)
 
     # --------------------------- STEPS functions -----------------------------
     def _initialize(self):
@@ -260,11 +217,12 @@ class ProtImodFiducialModel(ProtImodBaseTsAlign, ProtImodBaseXcorrFidModel, Prot
         self.sRate = tsSet.getSamplingRate()
         self.acq = tsSet.getAcquisition()
 
-    def convertInStep(self, ts: TiltSeries):
+    def convertInStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         self.convertInputStep(ts, ts.getTsPresentAcqOrders())
 
-    def generateFiducialSeedStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def generateFiducialSeedStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         if tsId in self.failedItems:
             return
         try:
@@ -290,8 +248,8 @@ class ProtImodFiducialModel(ProtImodBaseTsAlign, ProtImodBaseXcorrFidModel, Prot
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def generateFiducialModelStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def generateFiducialModelStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         if tsId in self.failedItems:
             return
         try:
@@ -391,9 +349,13 @@ class ProtImodFiducialModel(ProtImodBaseTsAlign, ProtImodBaseXcorrFidModel, Prot
                                 f'failed with the exception -> {e}'))
             logger.error(traceback.format_exc())
 
-    def computeOutputModelsStep(self, ts: TiltSeries):
+    def computeOutputModelsStep(self, tsId: str):
         """ Create the output set of landmark models with gaps. """
-        tsId = ts.getTsId()
+        ts = self._getInputTs(tsId)
+        if tsId in self._getPublishedTsIds(OUTPUT_FIDUCIAL_GAPS_NAME, OUTPUT_TS_FAILED_NAME):
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
         if tsId in self.failedItems:
             self.addToOutFailedSet(ts)
             return
@@ -426,6 +388,8 @@ class ProtImodFiducialModel(ProtImodBaseTsAlign, ProtImodBaseXcorrFidModel, Prot
             fiducialGapList = fiducialModel2List(fiducialModelGapTxtPath)
             fiducialDiameter = self.fiducialDiameter.get() * 10  # From nm to angstroms
 
+            # addLandmark appends: a file left by an earlier attempt would get its landmarks twice
+            path.cleanPath(landmarkModelGapsFilePath)
             landmarkModelGaps = LandmarkModel(tsId=tsId,
                                               tiltSeriesPointer=ts,
                                               fileName=landmarkModelGapsFilePath,
